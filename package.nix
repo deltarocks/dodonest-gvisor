@@ -1,0 +1,76 @@
+{
+  lib,
+  buildGo127Module,
+}:
+buildGo127Module (finalAttrs: {
+  pname = "sbx-gvisor";
+  version = lib.pipe ./go.mod [
+    lib.readFile
+    (lib.splitString "\n")
+    (lib.findFirst (lib.hasPrefix "\tgvisor.dev/gvisor v") (
+      throw "gvisor.dev/gvisor missing in go.mod"
+    ))
+    (lib.removePrefix "\tgvisor.dev/gvisor v")
+  ];
+
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./go.mod
+      ./go.sum
+      ./main.go
+      ./blobfs
+      ./sentry
+      ./vsock
+      ./sidecars
+    ];
+  };
+
+  vendorHash = "sha256-irQFXgKiJ9kI96FC33XaMoguQfWoF+uAPPFPQtb/vWo=";
+
+  subPackages = [
+    "."
+    "sentry"
+  ];
+  env.CGO_ENABLED = 0;
+  ldflags = [
+    "-s"
+    "-w"
+    "-X=gvisor.dev/gvisor/runsc/version.version=sbx-v${finalAttrs.version}"
+  ];
+  hardeningDisable = [ "all" ];
+  doCheck = false;
+
+  postBuild = ''
+    sidecarFlags=(
+      -Os -fno-pie -ffreestanding -fno-sanitize=all -fno-stack-protector
+      -fno-asynchronous-unwind-tables -fno-unwind-tables
+      -static -nostdlib -nostartfiles
+      -Wl,--build-id=none -Wl,--gc-sections -Wl,-s -Wl,-n
+    )
+    for s in procumounter prewarmer fdparking; do
+      $CC "''${sidecarFlags[@]}" -o "sidecars/$s" "sidecars/$s.c"
+    done
+  '';
+
+  postInstall = ''
+    libexec=$out/libexec/sbx-gvisor
+    mkdir -p $libexec/gvisor-bin
+    mv $out/bin/sbx-gvisor $libexec/sbx-runsc
+    mv $out/bin/sentry $libexec/gvisor-bin/gvisor_sentry
+    install -m755 sidecars/procumounter $libexec/gvisor-bin/gvisor-proc-umounter
+    install -m755 sidecars/prewarmer $libexec/gvisor-bin/gvisor-sentry-prewarmer
+    install -m755 sidecars/fdparking $libexec/gvisor-bin/runsc-fd-parking
+    ln -s ../libexec/sbx-gvisor/sbx-runsc $out/bin/sbx-runsc
+  '';
+
+  meta = {
+    homepage = "https://gvisor.dev";
+    license = lib.licenses.asl20;
+    mainProgram = "sbx-runsc";
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
+  };
+})
