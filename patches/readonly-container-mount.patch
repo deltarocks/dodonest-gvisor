@@ -1,0 +1,14 @@
+--- a/runsc/container/container.go
++++ b/runsc/container/container.go
+@@ -1216,7 +1216,10 @@
+ 		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) {
+ 			overlayMedium = config.NoOverlay
+ 		}
+-		if hint := mountHints.FindMount(c.Spec.Mounts[i].Source); hint != nil && hint.IsSandboxLocal() {
++		hint := mountHints.FindMount(c.Spec.Mounts[i].Source)
++		ownReadonly := hint != nil && hint.Share.String() == "container" &&
++			specutils.IsGoferMount(hint.Mount) && specutils.IsReadonlyMount(c.Spec.Mounts[i].Options)
++		if hint != nil && hint.IsSandboxLocal() && !ownReadonly {
+ 			// Note that we want overlayMedium=self even if this is a read-only mount so that
+ 			// the shared mount is created correctly. Future containers may mount this writably.
+ 			overlayMedium = config.SelfOverlay

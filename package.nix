@@ -20,6 +20,7 @@ buildGo127Module (finalAttrs: {
       ./go.sum
       ./main.go
       ./blobfs
+      ./fdtable
       ./sentry
       ./vsock
       ./sidecars
@@ -40,6 +41,11 @@ buildGo127Module (finalAttrs: {
   ];
   hardeningDisable = [ "all" ];
   doCheck = false;
+
+  postConfigure = ''
+    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
+  '';
 
   postBuild = ''
     sidecarFlags=(

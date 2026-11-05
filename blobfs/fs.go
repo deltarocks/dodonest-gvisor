@@ -11,6 +11,8 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+
+	"sbx-gvisor/fdtable"
 )
 
 var fileNameRe = regexp.MustCompile(`^[0-9A-Za-z._-]{1,255}$`)
@@ -33,6 +35,7 @@ type mount struct {
 	immutable bool
 	stats     map[string]result
 	lists     map[string]*listing
+	files     map[string]string
 	inos      map[string]uint64
 	nextIno   uint64
 }
@@ -42,18 +45,41 @@ func newMount(mountPath string) (*mount, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := dial(path.Join(mountPath, SocketName))
+	fdtable.Grow(filesFD)
+	m := &mount{
+		filesFD: filesFD,
+		stats:   make(map[string]result),
+		lists:   make(map[string]*listing),
+		files:   make(map[string]string),
+		inos:    make(map[string]uint64),
+	}
+	c, err := dial(path.Join(mountPath, SocketName), m.applyPush)
 	if err != nil {
 		unix.Close(filesFD)
 		return nil, err
 	}
-	return &mount{
-		client:  c,
-		filesFD: filesFD,
-		stats:   make(map[string]result),
-		lists:   make(map[string]*listing),
-		inos:    make(map[string]uint64),
-	}, nil
+	m.client = c
+	return m, nil
+}
+
+func (m *mount) applyPush(p *push) {
+	lists := make(map[string]*listing, len(p.Lists))
+	for i := range p.Lists {
+		lists[p.Lists[i].Path] = newListing(p.Lists[i].Entries)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.immutable = true
+	for p, l := range lists {
+		if _, ok := m.lists[p]; !ok {
+			m.lists[p] = l
+		}
+	}
+	for _, f := range p.Files {
+		if validFile(f.File) {
+			m.files[f.Path] = f.File
+		}
+	}
 }
 
 func (m *mount) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
@@ -125,6 +151,10 @@ func split(p string) (string, string) {
 func validName(name string) bool {
 	return name != "" && name != "." && name != ".." && len(name) <= 255 &&
 		!strings.ContainsAny(name, "/\x00")
+}
+
+func validFile(name string) bool {
+	return fileNameRe.MatchString(name) && name != "." && name != ".."
 }
 
 func validEntry(e *entry) bool {
@@ -240,9 +270,20 @@ func (m *mount) list(p string) (*listing, error) {
 		}
 		return nil, errno
 	}
-	l = &listing{byName: make(map[string]*entry, len(resp.Entries))}
-	for i := range resp.Entries {
-		e := &resp.Entries[i]
+	l = newListing(resp.Entries)
+	if resp.Cache {
+		m.mu.Lock()
+		m.immutable = true
+		m.lists[p] = l
+		m.mu.Unlock()
+	}
+	return l, nil
+}
+
+func newListing(entries []entry) *listing {
+	l := &listing{byName: make(map[string]*entry, len(entries))}
+	for i := range entries {
+		e := &entries[i]
 		if !validName(e.Name) || !validEntry(e) {
 			continue
 		}
@@ -253,13 +294,33 @@ func (m *mount) list(p string) (*listing, error) {
 		l.names = append(l.names, e.Name)
 	}
 	sort.Strings(l.names)
+	return l
+}
+
+func (m *mount) file(p string) (string, error) {
+	m.mu.Lock()
+	name, ok := m.files[p]
+	m.mu.Unlock()
+	if ok {
+		return name, nil
+	}
+	resp, err := m.client.call("open", p)
+	if err != nil {
+		return "", err
+	}
+	if resp.Error != "" {
+		return "", errnoOf(resp.Error)
+	}
+	if !validFile(resp.File) {
+		return "", unix.EIO
+	}
 	if resp.Cache {
 		m.mu.Lock()
 		m.immutable = true
-		m.lists[p] = l
+		m.files[p] = resp.File
 		m.mu.Unlock()
 	}
-	return l, nil
+	return resp.File, nil
 }
 
 func timestamp(ms int64) lisafs.StatxTimestamp {
@@ -417,17 +478,11 @@ func (fd *controlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 	if err != nil {
 		return nil, -1, err
 	}
-	resp, err := fd.m.client.call("open", fd.path)
+	file, err := fd.m.file(fd.path)
 	if err != nil {
 		return nil, -1, err
 	}
-	if resp.Error != "" {
-		return nil, -1, errnoOf(resp.Error)
-	}
-	if !fileNameRe.MatchString(resp.File) || resp.File == "." || resp.File == ".." {
-		return nil, -1, unix.EIO
-	}
-	hostFD, err := unix.Openat(fd.m.filesFD, resp.File, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	hostFD, err := unix.Openat(fd.m.filesFD, file, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, -1, unix.EIO
 	}

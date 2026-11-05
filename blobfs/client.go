@@ -26,6 +26,21 @@ type request struct {
 	Path string `json:"path"`
 }
 
+type pushList struct {
+	Path    string  `json:"path"`
+	Entries []entry `json:"entries"`
+}
+
+type pushFile struct {
+	Path string `json:"path"`
+	File string `json:"file"`
+}
+
+type push struct {
+	Lists []pushList `json:"lists"`
+	Files []pushFile `json:"files"`
+}
+
 type response struct {
 	ID      uint64  `json:"id"`
 	Error   string  `json:"error,omitempty"`
@@ -33,6 +48,7 @@ type response struct {
 	Entry   *entry  `json:"entry,omitempty"`
 	Entries []entry `json:"entries,omitempty"`
 	File    string  `json:"file,omitempty"`
+	Push    *push   `json:"push,omitempty"`
 }
 
 type client struct {
@@ -42,9 +58,10 @@ type client struct {
 	nextID  uint64
 	pending map[uint64]chan *response
 	broken  bool
+	onPush  func(*push)
 }
 
-func dial(path string) (*client, error) {
+func dial(path string, onPush func(*push)) (*client, error) {
 	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -53,7 +70,7 @@ func dial(path string) (*client, error) {
 		unix.Close(fd)
 		return nil, err
 	}
-	c := &client{fd: fd, pending: make(map[uint64]chan *response)}
+	c := &client{fd: fd, pending: make(map[uint64]chan *response), onPush: onPush}
 	go c.readLoop()
 	return c, nil
 }
@@ -128,6 +145,12 @@ func (c *client) readLoop() {
 		var resp response
 		if err := json.Unmarshal(payload, &resp); err != nil {
 			return
+		}
+		if resp.Push != nil {
+			if c.onPush != nil {
+				c.onPush(resp.Push)
+			}
+			continue
 		}
 		c.mu.Lock()
 		ch, ok := c.pending[resp.ID]

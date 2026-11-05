@@ -9,6 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/seccomp"
+
+	"sbx-gvisor/fdtable"
 )
 
 const (
@@ -49,6 +51,11 @@ func (Extension) SeccompRules() seccomp.SyscallRules {
 			seccomp.EqualTo(0),
 		},
 		unix.SYS_CONNECT: seccomp.MatchAll{},
+		unix.SYS_FCNTL: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.F_DUPFD_CLOEXEC),
+			seccomp.EqualTo(fdtable.Size - 1),
+		},
 	})
 }
 
