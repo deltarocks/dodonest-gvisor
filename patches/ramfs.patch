@@ -1,0 +1,13 @@
+--- a/runsc/boot/vfs.go
++++ b/runsc/boot/vfs.go
+@@ -149,6 +149,10 @@
+ 		AllowUserMount: true,
+ 		AllowUserList:  true,
+ 	})
++	vfsObj.MustRegisterFilesystemType("ramfs", &tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
++		AllowUserMount: true,
++		AllowUserList:  true,
++	})
+ 	vfsObj.MustRegisterFilesystemType(mqfs.Name, &mqfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+ 		AllowUserMount: true,
+ 		AllowUserList:  true,

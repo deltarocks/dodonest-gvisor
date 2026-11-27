@@ -43,8 +43,9 @@ buildGo127Module (finalAttrs: {
   doCheck = false;
 
   postConfigure = ''
-    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container
+    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/ramfs.patch}
   '';
 
   postBuild = ''
