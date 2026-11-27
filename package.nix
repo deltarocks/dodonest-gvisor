@@ -22,6 +22,7 @@ buildGo127Module (finalAttrs: {
       ./blobfs
       ./fdtable
       ./sentry
+      ./storefs
       ./vsock
       ./sidecars
     ];
@@ -43,9 +44,10 @@ buildGo127Module (finalAttrs: {
   doCheck = false;
 
   postConfigure = ''
-    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot
+    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot vendor/gvisor.dev/gvisor/runsc/fsgofer
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/ramfs.patch}
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/storefs.patch}
   '';
 
   postBuild = ''

@@ -1,0 +1,86 @@
+--- a/runsc/fsgofer/lisafs.go
++++ b/runsc/fsgofer/lisafs.go
+@@ -76,6 +76,10 @@
+ 
+ 	// Gofer process's EGID.
+ 	EGID int
++
++	// RootAllow, when not nil, is the set of names the mount point serves.
++	// Every other entry of the mount point is absent to the client.
++	RootAllow map[string]struct{}
+ }
+ 
+ var procSelfFD *rwfd.FD
+@@ -155,6 +159,7 @@
+ 		hostFD:         rootHostFD,
+ 		writableHostFD: atomicbitops.FromInt32(-1),
+ 		isMountPoint:   true,
++		allow:          i.config.RootAllow,
+ 	}
+ 	mountNode.IncRef() // Ref is transferred to ControlFD.
+ 	rootFD.ControlFD.Init(c, mountNode, linux.FileMode(stat.Mode), rootFD)
+@@ -220,6 +225,10 @@
+ 	// isMountpoint indicates whether this FD represents the mount point for its
+ 	// owning connection. isMountPoint is immutable.
+ 	isMountPoint bool
++
++	// allow, when not nil, is the set of names this FD serves. It is only set
++	// on a mount point and is immutable.
++	allow map[string]struct{}
+ }
+ 
+ var _ lisafs.ControlFDImpl = (*controlFDLisa)(nil)
+@@ -439,6 +448,11 @@
+ // +checklocksread:fd.ControlFD.conn.server.renameMu
+ // +checklocksexclude:fd.ControlFD.conn.fdsMu
+ func (fd *controlFDLisa) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
++	if fd.allow != nil {
++		if _, ok := fd.allow[name]; !ok {
++			return nil, lisafs.Statx{}, unix.ENOENT
++		}
++	}
+ 	childHostFD, err := tryOpen(func(flags int) (int, error) {
+ 		return unix.Openat(fd.hostFD, name, flags, 0)
+ 	})
+@@ -489,6 +503,11 @@
+ 	if fd.IsSymlink() {
+ 		return nil
+ 	}
++	if fd.allow != nil && len(path) > 0 {
++		if _, ok := fd.allow[path[0]]; !ok {
++			return nil
++		}
++	}
+ 	for _, name := range path {
+ 		curFD, err := unix.Openat(curDirFD, name, unix.O_PATH|openFlags, 0)
+ 		if err == unix.ENOENT {
+@@ -1173,6 +1192,9 @@
+ 
+ 	// hostFD is the host file descriptor which can be used to make syscalls.
+ 	hostFD int
++
++	// allow is the allow set of the control FD this was opened from.
++	allow map[string]struct{}
+ }
+ 
+ var _ lisafs.OpenFDImpl = (*openFDLisa)(nil)
+@@ -1182,6 +1204,7 @@
+ func (fd *controlFDLisa) newOpenFDLisa(hostFD int, flags uint32) *openFDLisa {
+ 	newFD := &openFDLisa{
+ 		hostFD: hostFD,
++		allow:  fd.allow,
+ 	}
+ 	newFD.OpenFD.Init(fd.FD(), flags, newFD)
+ 	return newFD
+@@ -1271,6 +1294,11 @@
+ 		}
+ 
+ 		fsutil.ParseDirents(direntsBuf[:n], func(ino uint64, off int64, ftype uint8, name string, reclen uint16) {
++			if fd.allow != nil && name != "." && name != ".." {
++				if _, ok := fd.allow[name]; !ok {
++					return
++				}
++			}
+ 			dirent := lisafs.Dirent64{
+ 				Ino:  primitive.Uint64(ino),
+ 				Off:  primitive.Uint64(off),
