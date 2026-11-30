@@ -16,8 +16,10 @@
         "aarch64-linux"
       ];
       imports = [ inputs.shelly.flakeModule ];
-      flake.overlays.default = final: _prev: {
+      flake.overlays.default = final: prev: {
         sbx-gvisor = final.callPackage ./package.nix { };
+        iron-proxy = final.callPackage ./iron-proxy.nix { };
+        passt = final.callPackage ./passt.nix { inherit (prev) passt; };
       };
       perSystem =
         { config, pkgs, ... }:
@@ -28,6 +30,8 @@
             in
             {
               inherit sbx-gvisor;
+              iron-proxy = pkgs.callPackage ./iron-proxy.nix { };
+              passt = pkgs.callPackage ./passt.nix { };
               default = sbx-gvisor;
             };
           shelly.shells.default = {
