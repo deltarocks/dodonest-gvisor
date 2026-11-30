@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
 
@@ -44,14 +45,23 @@ enum Mode {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
-    Unshare {
-        #[arg(long)]
-        net: bool,
-        #[arg(long)]
-        map_root_user: bool,
-        #[arg(last = true, required = true)]
-        command: Vec<OsString>,
-    },
+    Unshare(UnshareArgs),
+}
+
+#[derive(Args)]
+struct UnshareArgs {
+    #[arg(long)]
+    net: bool,
+    #[arg(long)]
+    pid: bool,
+    #[arg(long)]
+    mount_proc: bool,
+    #[arg(long)]
+    map_root_user: bool,
+    #[arg(long)]
+    wait_stdin: bool,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -83,13 +93,13 @@ extern "C" fn forward(signal: libc::c_int) {
     }
 }
 
-fn fork_and_wait(command: &[OsString]) -> Result<ExitCode> {
+fn fork_and_wait(command: &[OsString], prepare: impl FnOnce() -> Result<()>) -> Result<ExitCode> {
     let child = unsafe { libc::fork() };
     if child == -1 {
         return Err(os_error("forking".into()));
     }
     if child == 0 {
-        let error = match die_with_parent() {
+        let error = match die_with_parent().and_then(|()| prepare()) {
             Ok(()) => exec(command),
             Err(error) => error,
         };
@@ -133,7 +143,7 @@ fn enter(target: i32, user: bool, net: bool, pid: bool, command: &[OsString]) ->
     let wanted = [
         (user, "user", libc::CLONE_NEWUSER),
         (net, "net", libc::CLONE_NEWNET),
-        (pid, "pid", libc::CLONE_NEWPID),
+        (pid, "pid_for_children", libc::CLONE_NEWPID),
     ];
     let mut namespaces = Vec::new();
     for (_, name, flag) in wanted.into_iter().filter(|(on, ..)| *on) {
@@ -150,28 +160,100 @@ fn enter(target: i32, user: bool, net: bool, pid: bool, command: &[OsString]) ->
     }
     drop(namespaces);
     if pid {
-        fork_and_wait(command)
+        fork_and_wait(command, || Ok(()))
     } else {
         Err(exec(command))
     }
 }
 
-fn unshare(net: bool, map_root_user: bool, command: &[OsString]) -> Result<ExitCode> {
+fn wait_for_start() -> Result<()> {
+    let mut byte = 0u8;
+    loop {
+        match unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } {
+            1 => return Ok(()),
+            0 => bail!("stdin closed before the start signal"),
+            _ => {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(anyhow::Error::new(error).context("waiting for the start signal"));
+                }
+            }
+        }
+    }
+}
+
+fn detach_stdin() -> Result<()> {
+    let null = File::open("/dev/null").context("opening /dev/null")?;
+    if unsafe { libc::dup2(null.as_raw_fd(), 0) } == -1 {
+        return Err(os_error("detaching stdin".into()));
+    }
+    Ok(())
+}
+
+fn mount_proc() -> Result<()> {
+    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let result = unsafe {
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            flags,
+            std::ptr::null(),
+        )
+    };
+    if result != 0 {
+        return Err(os_error("mounting /proc".into()));
+    }
+    Ok(())
+}
+
+fn unshare(args: UnshareArgs) -> Result<ExitCode> {
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
     let mut flags = libc::CLONE_NEWUSER;
-    if net {
+    if args.net {
         flags |= libc::CLONE_NEWNET;
+    }
+    if args.pid {
+        flags |= libc::CLONE_NEWPID;
+    }
+    if args.mount_proc {
+        flags |= libc::CLONE_NEWNS;
     }
     if unsafe { libc::unshare(flags) } != 0 {
         return Err(os_error("unsharing namespaces".into()));
     }
-    if map_root_user {
+    if args.map_root_user {
         std::fs::write("/proc/self/setgroups", "deny").context("denying setgroups")?;
         std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).context("mapping the user")?;
         std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("mapping the group")?;
     }
-    fork_and_wait(command)
+    if args.mount_proc {
+        let result = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        };
+        if result != 0 {
+            return Err(os_error("making mounts private".into()));
+        }
+    }
+    if args.wait_stdin {
+        wait_for_start()?;
+    }
+    fork_and_wait(&args.command, || {
+        if args.wait_stdin {
+            detach_stdin()?;
+        }
+        if args.mount_proc {
+            mount_proc()?;
+        }
+        Ok(())
+    })
 }
 
 fn main() -> ExitCode {
@@ -188,11 +270,7 @@ fn main() -> ExitCode {
             pid,
             command,
         } => enter(target, user, net, pid, &command),
-        Mode::Unshare {
-            net,
-            map_root_user,
-            command,
-        } => unshare(net, map_root_user, &command),
+        Mode::Unshare(args) => unshare(args),
     };
     match result {
         Ok(code) => code,
