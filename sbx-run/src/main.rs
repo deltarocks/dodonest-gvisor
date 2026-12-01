@@ -1,7 +1,10 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,6 +18,16 @@ use anyhow::bail;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use rustix::io::retry_on_intr;
+use rustix::mount::MountFlags;
+use rustix::mount::MountPropagationFlags;
+use rustix::pipe::PipeFlags;
+use rustix::process::Pid;
+use rustix::process::Signal;
+use rustix::process::WaitOptions;
+use rustix::process::WaitStatus;
+use rustix::thread::LinkNameSpaceType;
+use rustix::thread::UnshareFlags;
 
 #[derive(Parser)]
 #[command(name = "sbx-run")]
@@ -58,25 +71,26 @@ struct UnshareArgs {
     mount_proc: bool,
     #[arg(long)]
     map_root_user: bool,
-    #[arg(long)]
-    wait_stdin: bool,
+    #[arg(
+        long,
+        num_args = 1..,
+        value_terminator = ";",
+        allow_hyphen_values = true
+    )]
+    attach: Vec<OsString>,
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
 }
 
+const FORWARDED: [Signal; 3] = [Signal::TERM, Signal::INT, Signal::HUP];
+
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
-fn os_error(what: String) -> anyhow::Error {
-    anyhow::Error::new(std::io::Error::last_os_error()).context(what)
-}
-
-fn die_with_parent() -> Result<()> {
+fn die_with_parent() -> std::io::Result<()> {
     let parent = parent_id();
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) } != 0 {
-        return Err(os_error("setting the parent death signal".into()));
-    }
+    rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
     if parent_id() != parent {
-        bail!("the parent exited before sbx-run started");
+        return Err(rustix::io::Errno::SRCH.into());
     }
     Ok(())
 }
@@ -86,46 +100,83 @@ fn exec(command: &[OsString]) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("executing {}", command[0].to_string_lossy()))
 }
 
-extern "C" fn forward(signal: libc::c_int) {
-    let child = CHILD.load(Ordering::Relaxed);
-    if child > 0 {
-        unsafe { libc::kill(child, signal) };
+enum Forked {
+    Child,
+    Parent(Pid),
+}
+
+fn fork() -> Result<Forked> {
+    match unsafe { libc::fork() } {
+        -1 => Err(anyhow::Error::new(std::io::Error::last_os_error()).context("forking")),
+        0 => Ok(Forked::Child),
+        pid => Ok(Forked::Parent(
+            Pid::from_raw(pid).context("fork returned an invalid pid")?,
+        )),
     }
 }
 
-fn fork_and_wait(command: &[OsString], prepare: impl FnOnce() -> Result<()>) -> Result<ExitCode> {
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return Err(os_error("forking".into()));
+fn exit_child(error: anyhow::Error) -> ! {
+    eprintln!("sbx-run: {error:#}");
+    unsafe { libc::_exit(127) }
+}
+
+enum Disposition {
+    Forward,
+    Default,
+}
+
+fn set_disposition(signal: Signal, disposition: Disposition) {
+    let handler = match disposition {
+        Disposition::Forward => forward as *const () as libc::sighandler_t,
+        Disposition::Default => libc::SIG_DFL,
+    };
+    unsafe { libc::signal(signal.as_raw(), handler) };
+}
+
+extern "C" fn forward(signal: libc::c_int) {
+    if let (Some(child), Some(signal)) = (
+        Pid::from_raw(CHILD.load(Ordering::Relaxed)),
+        Signal::from_named_raw(signal),
+    ) {
+        let _ = rustix::process::kill_process(child, signal);
     }
-    if child == 0 {
-        let error = match die_with_parent().and_then(|()| prepare()) {
-            Ok(()) => exec(command),
-            Err(error) => error,
-        };
-        eprintln!("sbx-run: {error:#}");
-        unsafe { libc::_exit(127) };
+}
+
+fn wait_child(child: Pid) -> Result<WaitStatus> {
+    match retry_on_intr(|| rustix::process::waitpid(Some(child), WaitOptions::empty()))? {
+        Some((_, status)) => Ok(status),
+        None => bail!("waitpid returned no status"),
     }
-    CHILD.store(child, Ordering::Relaxed);
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        unsafe { libc::signal(signal, forward as *const () as libc::sighandler_t) };
+}
+
+fn spawn_and_wait(
+    command: &[OsString],
+    mut prepare: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+) -> Result<ExitCode> {
+    let mut spawn = Command::new(&command[0]);
+    spawn.args(&command[1..]);
+    unsafe {
+        spawn.pre_exec(move || {
+            die_with_parent()?;
+            prepare()
+        })
+    };
+    let mut child = spawn
+        .spawn()
+        .with_context(|| format!("starting {}", command[0].to_string_lossy()))?;
+    CHILD.store(child.id() as i32, Ordering::Relaxed);
+    for signal in FORWARDED {
+        set_disposition(signal, Disposition::Forward);
     }
-    let mut status = 0;
-    while unsafe { libc::waitpid(child, &mut status, 0) } != child {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            return Err(anyhow::Error::new(error).context("waiting for the command"));
+    let status = child.wait().context("waiting for the command")?;
+    if let Some(raw) = status.signal() {
+        if let Some(signal) = Signal::from_named_raw(raw) {
+            set_disposition(signal, Disposition::Default);
+            let _ = rustix::process::kill_process(rustix::process::getpid(), signal);
         }
+        return Ok(ExitCode::from((128 + raw) as u8));
     }
-    if libc::WIFSIGNALED(status) {
-        let signal = libc::WTERMSIG(status);
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::kill(libc::getpid(), signal);
-        }
-        return Ok(ExitCode::from((128 + signal) as u8));
-    }
-    Ok(ExitCode::from(libc::WEXITSTATUS(status) as u8))
+    Ok(ExitCode::from(status.code().unwrap_or(127) as u8))
 }
 
 fn run(die: bool, cgroup: Option<PathBuf>, command: &[OsString]) -> Result<ExitCode> {
@@ -134,125 +185,139 @@ fn run(die: bool, cgroup: Option<PathBuf>, command: &[OsString]) -> Result<ExitC
             .with_context(|| format!("joining the cgroup {}", dir.display()))?;
     }
     if die {
-        die_with_parent()?;
+        die_with_parent().context("dying with the parent")?;
     }
     Err(exec(command))
 }
 
 fn enter(target: i32, user: bool, net: bool, pid: bool, command: &[OsString]) -> Result<ExitCode> {
     let wanted = [
-        (user, "user", libc::CLONE_NEWUSER),
-        (net, "net", libc::CLONE_NEWNET),
-        (pid, "pid_for_children", libc::CLONE_NEWPID),
+        (user, "user", LinkNameSpaceType::User),
+        (net, "net", LinkNameSpaceType::Network),
+        (pid, "pid_for_children", LinkNameSpaceType::ProcessID),
     ];
     let mut namespaces = Vec::new();
-    for (_, name, flag) in wanted.into_iter().filter(|(on, ..)| *on) {
+    for (_, name, kind) in wanted.into_iter().filter(|(on, ..)| *on) {
         let path = format!("/proc/{target}/ns/{name}");
         let file = File::open(&path).with_context(|| format!("opening {path}"))?;
-        namespaces.push((file, name, flag));
+        namespaces.push((file, name, kind));
     }
-    for (file, name, flag) in &namespaces {
-        if unsafe { libc::setns(file.as_raw_fd(), *flag) } != 0 {
-            return Err(os_error(format!(
-                "entering the {name} namespace of {target}"
-            )));
-        }
+    for (file, name, kind) in &namespaces {
+        rustix::thread::move_into_link_name_space(file.as_fd(), Some(*kind))
+            .with_context(|| format!("entering the {name} namespace of {target}"))?;
     }
     drop(namespaces);
     if pid {
-        fork_and_wait(command, || Ok(()))
+        spawn_and_wait(command, || Ok(()))
     } else {
         Err(exec(command))
     }
 }
 
-fn wait_for_start() -> Result<()> {
-    let mut byte = 0u8;
-    loop {
-        match unsafe { libc::read(0, (&mut byte as *mut u8).cast(), 1) } {
-            1 => return Ok(()),
-            0 => bail!("stdin closed before the start signal"),
-            _ => {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::EINTR) {
-                    return Err(anyhow::Error::new(error).context("waiting for the start signal"));
-                }
+struct Attach {
+    helper: Pid,
+    ready: OwnedFd,
+}
+
+impl Attach {
+    fn fork(command: &[OsString]) -> Result<Self> {
+        let holder = rustix::process::getpid();
+        let (wait, ready) =
+            rustix::pipe::pipe_with(PipeFlags::CLOEXEC).context("creating the attach pipe")?;
+        let helper = match fork()? {
+            Forked::Child => {
+                drop(ready);
+                let prepared = die_with_parent()
+                    .context("dying with the holder")
+                    .and_then(|()| wait_for_ready(&wait))
+                    .and_then(|()| {
+                        rustix::stdio::dup2_stdout(std::io::stderr())
+                            .context("redirecting stdout to stderr")
+                    });
+                exit_child(match prepared {
+                    Ok(()) => {
+                        let mut command = command.to_vec();
+                        command.push(holder.as_raw_nonzero().to_string().into());
+                        exec(&command)
+                    }
+                    Err(error) => error,
+                })
             }
+            Forked::Parent(helper) => helper,
+        };
+        Ok(Self { helper, ready })
+    }
+
+    fn run(self) -> Result<()> {
+        File::from(self.ready)
+            .write_all(&[1])
+            .context("signalling the attach helper")?;
+        let status = wait_child(self.helper).context("waiting for the attach command")?;
+        if status.exit_status() != Some(0) {
+            bail!(
+                "the attach command failed with status {:#x}",
+                status.as_raw()
+            );
         }
+        Ok(())
     }
 }
 
-fn detach_stdin() -> Result<()> {
-    let null = File::open("/dev/null").context("opening /dev/null")?;
-    if unsafe { libc::dup2(null.as_raw_fd(), 0) } == -1 {
-        return Err(os_error("detaching stdin".into()));
+fn wait_for_ready(fd: &OwnedFd) -> Result<()> {
+    let mut byte = [0u8];
+    match retry_on_intr(|| rustix::io::read(fd, &mut byte)).context("waiting for the holder")? {
+        0 => bail!("the holder exited before its namespaces were ready"),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-fn mount_proc() -> Result<()> {
-    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-    let result = unsafe {
-        libc::mount(
-            c"proc".as_ptr(),
-            c"/proc".as_ptr(),
-            c"proc".as_ptr(),
-            flags,
-            std::ptr::null(),
-        )
-    };
-    if result != 0 {
-        return Err(os_error("mounting /proc".into()));
-    }
-    Ok(())
+fn mount_proc() -> std::io::Result<()> {
+    Ok(rustix::mount::mount(
+        c"proc",
+        c"/proc",
+        c"proc",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        None,
+    )?)
 }
 
 fn unshare(args: UnshareArgs) -> Result<ExitCode> {
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
-    let mut flags = libc::CLONE_NEWUSER;
+    let uid = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    let mut flags = UnshareFlags::NEWUSER;
     if args.net {
-        flags |= libc::CLONE_NEWNET;
+        flags |= UnshareFlags::NEWNET;
     }
     if args.pid {
-        flags |= libc::CLONE_NEWPID;
+        flags |= UnshareFlags::NEWPID;
     }
     if args.mount_proc {
-        flags |= libc::CLONE_NEWNS;
+        flags |= UnshareFlags::NEWNS;
     }
-    if unsafe { libc::unshare(flags) } != 0 {
-        return Err(os_error("unsharing namespaces".into()));
-    }
+    let attach = match args.attach.is_empty() {
+        true => None,
+        false => Some(Attach::fork(&args.attach)?),
+    };
+    unsafe { rustix::thread::unshare_unsafe(flags) }.context("unsharing namespaces")?;
     if args.map_root_user {
         std::fs::write("/proc/self/setgroups", "deny").context("denying setgroups")?;
         std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).context("mapping the user")?;
         std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).context("mapping the group")?;
     }
     if args.mount_proc {
-        let result = unsafe {
-            libc::mount(
-                std::ptr::null(),
-                c"/".as_ptr(),
-                std::ptr::null(),
-                libc::MS_REC | libc::MS_PRIVATE,
-                std::ptr::null(),
-            )
-        };
-        if result != 0 {
-            return Err(os_error("making mounts private".into()));
-        }
+        rustix::mount::mount_change(
+            c"/",
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .context("making mounts private")?;
     }
-    if args.wait_stdin {
-        wait_for_start()?;
+    if let Some(attach) = attach {
+        attach.run()?;
     }
-    fork_and_wait(&args.command, || {
-        if args.wait_stdin {
-            detach_stdin()?;
-        }
-        if args.mount_proc {
-            mount_proc()?;
-        }
-        Ok(())
+    let mount = args.mount_proc;
+    spawn_and_wait(&args.command, move || match mount {
+        true => mount_proc(),
+        false => Ok(()),
     })
 }
 
