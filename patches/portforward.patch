@@ -1,0 +1,229 @@
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -2501,7 +2501,7 @@
+ 	pair := pf.ProxyPair{To: fdConn}
+ 
+ 	switch l.root.conf.Network {
+-	case config.NetworkSandbox:
++	case config.NetworkSandbox, config.NetworkNone:
+ 		stack := l.k.RootNetworkNamespace().Stack().(*netstack.Stack).Stack
+ 		nsConn, err := pf.NewNetstackConn(stack, opts.Port)
+ 		if err != nil {
+--- a/runsc/boot/portforward/portforward_fd_rw.go
++++ b/runsc/boot/portforward/portforward_fd_rw.go
+@@ -18,8 +18,10 @@
+ 	"io"
+ 	"sync"
+ 
++	"gvisor.dev/gvisor/pkg/abi/linux"
+ 	"gvisor.dev/gvisor/pkg/context"
+ 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/sentry/socket"
+ 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+ 	"gvisor.dev/gvisor/pkg/usermem"
+ 	"gvisor.dev/gvisor/pkg/waiter"
+@@ -68,6 +70,9 @@
+ 	// host fd FileDescriptions use recvmsg which returns zero when the
+ 	// peer has shutdown. When that happens return EOF.
+ 	if n == 0 && err == nil {
++		if r.file.Readiness(waiter.EventHUp)&waiter.EventHUp != 0 {
++			return 0, io.ErrClosedPipe
++		}
+ 		return 0, io.EOF
+ 	}
+ 	return int(n), err
+@@ -78,7 +83,7 @@
+ 	var notifyCh chan struct{}
+ 	var waitEntry waiter.Entry
+ 	n, err := r.file.Write(ctx, usermem.BytesIOSequence(buf), vfs.WriteOptions{})
+-	for linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
++	for n == 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+ 		if notifyCh == nil {
+ 			waitEntry, notifyCh = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
+ 			// Register for when the endpoint is writable or disconnected.
+@@ -92,9 +97,18 @@
+ 		}
+ 		n, err = r.file.Write(ctx, usermem.BytesIOSequence(buf), vfs.WriteOptions{})
+ 	}
++	if n > 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
++		err = nil
++	}
+ 	return int(n), err
+ }
+ 
++func (r *fileDescriptionConn) CloseWrite(ctx context.Context) {
++	if s, ok := r.file.Impl().(socket.Socket); ok {
++		s.Shutdown(nil, linux.SHUT_WR)
++	}
++}
++
+ // Close implements proxyConn.Close.
+ func (r *fileDescriptionConn) Close(ctx context.Context) {
+ 	r.once.Do(func() {
+--- a/runsc/boot/portforward/portforward.go
++++ b/runsc/boot/portforward/portforward.go
+@@ -16,8 +16,11 @@
+ package portforward
+ 
+ import (
++	"errors"
+ 	"fmt"
++	"io"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"gvisor.dev/gvisor/pkg/cleanup"
+ 	"gvisor.dev/gvisor/pkg/context"
+@@ -34,6 +37,7 @@
+ 	// Read performs a read on this connection. Read should block on ErrWouldBlock by the underlying
+ 	// connection, but it must listen to `cancel` to interrupt blocked calls.
+ 	Read(ctx context.Context, buf []byte, cancel <-chan struct{}) (int, error)
++	CloseWrite(ctx context.Context)
+ 	// Close cleans up all resources owned by this proxyConn.
+ 	Close(ctx context.Context)
+ }
+@@ -71,42 +75,31 @@
+ 	}
+ }
+ 
+-// readFrom reads from the application's vfs.FileDescription and writes to the shim.
+-func (pf *Proxy) readFrom(ctx context.Context) error {
++func (pf *Proxy) copy(ctx context.Context, dst, src proxyConn, cancel chan struct{}) error {
+ 	buf := make([]byte, 16384 /* 16kb buffer size */)
+ 	for ctx.Err() == nil {
+-		if err := doCopy(ctx, pf.to, pf.from, buf, pf.cancelFrom); err != nil {
+-			return fmt.Errorf("readFrom failed on container %q: %v", pf.cid, err)
++		n, err := src.Read(ctx, buf, cancel)
++		if errors.Is(err, io.EOF) {
++			dst.CloseWrite(ctx)
++			return nil
+ 		}
+-	}
+-	return ctx.Err()
+-}
+-
+-// readTo writes to the application's vfs.FileDescription and reads from the shim.
+-func (pf *Proxy) readTo(ctx context.Context) error {
+-	buf := make([]byte, 16384 /* 16kb buffer size */)
+-	for ctx.Err() == nil {
+-		if err := doCopy(ctx, pf.from, pf.to, buf, pf.cancelTo); err != nil {
+-			return fmt.Errorf("readTo failed on container %q: %v", pf.cid, err)
++		if err != nil {
++			return fmt.Errorf("failed to read from %q: err %v", src.Name(), err)
++		}
++		for written := 0; written < n; {
++			m, err := dst.Write(ctx, buf[written:n], cancel)
++			if err == nil && m == 0 {
++				err = io.ErrShortWrite
++			}
++			if err != nil {
++				return fmt.Errorf("failed to write to %q: err %v", dst.Name(), err)
++			}
++			written += m
+ 		}
+ 	}
+ 	return ctx.Err()
+ }
+ 
+-// doCopy is the shared copy code for each of 'readFrom' and 'readTo'.
+-func doCopy(ctx context.Context, dst, src proxyConn, buf []byte, cancel chan struct{}) error {
+-	n, err := src.Read(ctx, buf, cancel)
+-	if err != nil {
+-		return fmt.Errorf("failed to read from %q: err %v", src.Name(), err)
+-	}
+-
+-	_, err = dst.Write(ctx, buf[0:n], cancel)
+-	if err != nil {
+-		return fmt.Errorf("failed to write to %q: err %v", src.Name(), err)
+-	}
+-	return nil
+-}
+-
+ // Start starts the proxy. On error on either end, the proxy cleans itself up by stopping both
+ // connections.
+ func (pf *Proxy) Start(ctx context.Context) {
+@@ -115,22 +108,23 @@
+ 		pf.from.Close(ctx)
+ 	})
+ 
+-	pf.wg.Add(1)
+-	go func() {
+-		if err := pf.readFrom(ctx); err != nil {
+-			ctx.Warningf("Shutting down copy from %q to %q on container %s: %v", pf.from.Name(), pf.to.Name(), pf.cid, err)
+-		}
+-		pf.wg.Done()
+-		pf.Close()
+-	}()
+-	pf.wg.Add(1)
+-	go func() {
+-		if err := pf.readTo(ctx); err != nil {
+-			ctx.Warningf("Shutting down copy from %q to %q on container %s: %v", pf.to.Name(), pf.from.Name(), pf.cid, err)
+-		}
+-		pf.wg.Done()
+-		pf.Close()
+-	}()
++	var open atomic.Int32
++	open.Store(2)
++	run := func(dst, src proxyConn, cancel chan struct{}) {
++		pf.wg.Add(1)
++		go func() {
++			err := pf.copy(ctx, dst, src, cancel)
++			if err != nil {
++				ctx.Warningf("Shutting down copy from %q to %q on container %s: %v", src.Name(), dst.Name(), pf.cid, err)
++			}
++			pf.wg.Done()
++			if err != nil || open.Add(-1) == 0 {
++				pf.Close()
++			}
++		}()
++	}
++	run(pf.to, pf.from, pf.cancelFrom)
++	run(pf.from, pf.to, pf.cancelTo)
+ }
+ 
+ // AddCleanup adds a cleanup to this Proxy's cleanup.
+--- a/runsc/boot/portforward/portforward_hostinet.go
++++ b/runsc/boot/portforward/portforward_hostinet.go
+@@ -133,7 +133,7 @@
+ 	var ch chan struct{}
+ 	var e waiter.Entry
+ 	n, err := s.fd.Write(buf)
+-	for ctx.Err() == nil && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
++	for n == 0 && ctx.Err() == nil && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+ 		if ch == nil {
+ 			e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
+ 			// Register for when the endpoint is writable or disconnected.
+@@ -150,6 +150,9 @@
+ 		}
+ 		n, err = s.fd.Write(buf)
+ 	}
++	if n > 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
++		err = nil
++	}
+ 	return n, err
+ }
+ 
+@@ -163,6 +166,10 @@
+ 	fdnotifier.UpdateFD(int32(s.fd.FD()))
+ }
+ 
++func (s *hostInetConn) CloseWrite(_ context.Context) {
++	unix.Shutdown(s.fd.FD(), unix.SHUT_WR)
++}
++
+ // Close closes the host socket and removes it from notifications.
+ func (s *hostInetConn) Close(_ context.Context) {
+ 	s.once.Do(func() {
+--- a/runsc/boot/portforward/portforward_netstack.go
++++ b/runsc/boot/portforward/portforward_netstack.go
+@@ -154,6 +154,10 @@
+ 	return int(res), nil
+ }
+ 
++func (n *netstackConn) CloseWrite(_ context.Context) {
++	n.ep.Shutdown(tcpip.ShutdownWrite)
++}
++
+ // Close implements proxyConn.Close.
+ func (n *netstackConn) Close(_ context.Context) {
+ 	n.once.Do(func() { n.ep.Close() })

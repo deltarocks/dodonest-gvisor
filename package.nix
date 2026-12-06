@@ -21,6 +21,7 @@ buildGo127Module (finalAttrs: {
       ./go.sum
       ./main.go
       ./blobfs
+      ./connect
       ./fdtable
       ./sentry
       ./storefs
@@ -49,6 +50,7 @@ buildGo127Module (finalAttrs: {
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/ramfs.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/storefs.patch}
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/portforward.patch}
   '';
 
   postBuild = ''
