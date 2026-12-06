@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::os::unix::process::parent_id;
@@ -200,6 +201,9 @@ fn enter(target: i32, user: bool, net: bool, pid: bool, command: &[OsString]) ->
     for (_, name, kind) in wanted.into_iter().filter(|(on, ..)| *on) {
         let path = format!("/proc/{target}/ns/{name}");
         let file = File::open(&path).with_context(|| format!("opening {path}"))?;
+        if kind == LinkNameSpaceType::ProcessID {
+            ensure_pid_init(target, &file)?;
+        }
         namespaces.push((file, name, kind));
     }
     for (file, name, kind) in &namespaces {
@@ -212,6 +216,22 @@ fn enter(target: i32, user: bool, net: bool, pid: bool, command: &[OsString]) ->
     } else {
         Err(exec(command))
     }
+}
+
+fn ensure_pid_init(target: i32, namespace: &File) -> Result<()> {
+    let wanted = namespace
+        .metadata()
+        .with_context(|| format!("reading the PID namespace of {target}"))?;
+    let path = format!("/proc/{target}/task/{target}/children");
+    let children = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+    let has_init = children.split_whitespace().any(|child| {
+        std::fs::metadata(format!("/proc/{child}/ns/pid"))
+            .is_ok_and(|ns| ns.dev() == wanted.dev() && ns.ino() == wanted.ino())
+    });
+    if !has_init {
+        bail!("the PID namespace of {target} has no init process yet");
+    }
+    Ok(())
 }
 
 struct Attach {
