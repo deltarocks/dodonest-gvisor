@@ -1,0 +1,175 @@
+--- a/pkg/sentry/control/controlapi/proc.go
++++ b/pkg/sentry/control/controlapi/proc.go
+@@ -72,6 +72,8 @@
+ 
+ 	// ContainerID is the container for the process being executed.
+ 	ContainerID string
++
++	DieWithClient bool
+ }
+ 
+ // String prints the arguments as a string.
+--- a/runsc/boot/loader.go
++++ b/runsc/boot/loader.go
+@@ -35,6 +35,7 @@
+ 	"gvisor.dev/gvisor/pkg/coverage"
+ 	"gvisor.dev/gvisor/pkg/cpuid"
+ 	"gvisor.dev/gvisor/pkg/fd"
++	"gvisor.dev/gvisor/pkg/fdnotifier"
+ 	"gvisor.dev/gvisor/pkg/gomaxprocs"
+ 	"gvisor.dev/gvisor/pkg/log"
+ 	"gvisor.dev/gvisor/pkg/memutil"
+@@ -69,6 +70,7 @@
+ 	"gvisor.dev/gvisor/pkg/sentry/time"
+ 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
+ 	"gvisor.dev/gvisor/pkg/sentry/usage"
++	"gvisor.dev/gvisor/pkg/waiter"
+ 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+ 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
+ 	"gvisor.dev/gvisor/pkg/sighandling"
+@@ -1925,10 +1927,25 @@
+ 	}
+ 	args.SeccompProgram = seccompProgram
+ 
++	var client *fd.FD
++	if args.DieWithClient {
++		if len(args.Files) == 0 {
++			return 0, fmt.Errorf("the client pipe is missing")
++		}
++		client, err = fd.NewFromFile(args.Files[len(args.Files)-1])
++		if err != nil {
++			return 0, fmt.Errorf("duplicating the client pipe: %w", err)
++		}
++		args.Files = args.Files[:len(args.Files)-1]
++	}
++
+ 	// Start the process.
+ 	proc := control.Proc{Kernel: l.k}
+ 	newTG, tgid, ttyFile, err := control.ExecAsync(&proc, args)
+ 	if err != nil {
++		if client != nil {
++			client.Close()
++		}
+ 		return 0, err
+ 	}
+ 
+@@ -1939,9 +1956,74 @@
+ 	}
+ 	log.Debugf("updated processes: %v", l.processes)
+ 
++	if client != nil {
++		if err := l.dieWithClient(client, eid, newTG); err != nil {
++			l.killSession(newTG)
++			return 0, fmt.Errorf("watching the client pipe: %w", err)
++		}
++	}
++
+ 	return tgid, nil
+ }
+ 
++func (l *Loader) dieWithClient(client *fd.FD, eid execID, tg *kernel.ThreadGroup) error {
++	var queue waiter.Queue
++	if err := fdnotifier.AddFD(int32(client.FD()), &queue); err != nil {
++		client.Close()
++		return err
++	}
++	mask := waiter.EventHUp | waiter.EventErr
++	entry, closed := waiter.NewChannelEntry(mask)
++	queue.EventRegister(&entry)
++	if err := fdnotifier.UpdateFD(int32(client.FD())); err != nil {
++		queue.EventUnregister(&entry)
++		fdnotifier.RemoveFD(int32(client.FD()))
++		client.Close()
++		return err
++	}
++	go func() {
++		if fdnotifier.NonBlockingPoll(int32(client.FD()), mask)&mask == 0 {
++			<-closed
++		}
++		queue.EventUnregister(&entry)
++		fdnotifier.RemoveFD(int32(client.FD()))
++		client.Close()
++		if tg.Leader().ExitState() != kernel.TaskExitNone {
++			return
++		}
++		log.Infof("Client of process %d in container %q exited, killing its session", eid.pid, eid.cid)
++		l.killSession(tg)
++		tg.WaitExited()
++		l.mu.Lock()
++		delete(l.processes, eid)
++		l.mu.Unlock()
++	}()
++	return nil
++}
++
++func (l *Loader) killSession(root *kernel.ThreadGroup) {
++	l.k.Pause()
++	defer l.k.Unpause()
++	session := root.Session()
++	for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
++		if (session == nil || tg.Session() != session) && !descendsFrom(tg, root) {
++			continue
++		}
++		if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
++			log.Warningf("Killing process %d: %v", l.k.RootPIDNamespace().IDOfThreadGroup(tg), err)
++		}
++	}
++}
++
++func descendsFrom(tg, root *kernel.ThreadGroup) bool {
++	for t := tg.Leader(); t != nil; t = t.Parent() {
++		if t.ThreadGroup() == root {
++			return true
++		}
++	}
++	return false
++}
++
+ // waitContainer waits for the init process of a container to exit.
+ //
+ // +checklocksexclude:l.mu
+--- a/runsc/cmd/exec.go
++++ b/runsc/cmd/exec.go
+@@ -21,6 +21,7 @@
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -69,6 +70,8 @@
+ 	// execPath is the path of the program to execute. If empty, the program is
+ 	// resolved from argv[0]. Mutually exclusive with --exec-fd.
+ 	execPath string
++
++	dieWithClient bool
+ }
+ 
+ // Name implements subcommands.Command.Name.
+@@ -115,6 +118,7 @@
+ 	f.Var(&ex.passFDs, "pass-fd", "file descriptor passed to the container in M:N format, where M is the host and N is the guest descriptor (can be supplied multiple times)")
+ 	f.IntVar(&ex.execFD, "exec-fd", -1, "host file descriptor used for program execution")
+ 	f.StringVar(&ex.execPath, "exec-path", "", "path of the program to execute; if unset, it is resolved from argv[0]. Mutually exclusive with --exec-fd")
++	f.BoolVar(&ex.dieWithClient, "die-with-client", false, "kill the process, its session and its descendants when this command exits before the process")
+ }
+ 
+ // FetchSpec implements util.SubCommand.FetchSpec.
+@@ -197,6 +201,17 @@
+ }
+ 
+ func (ex *Exec) exec(conf *config.Config, c *container.Container, e *controlapi.ExecArgs, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
++	if ex.dieWithClient {
++		lifeline, client, err := os.Pipe()
++		if err != nil {
++			return util.Errorf("creating the client pipe: %v", err)
++		}
++		defer lifeline.Close()
++		defer runtime.KeepAlive(client)
++		e.Files = append(e.Files, lifeline)
++		e.DieWithClient = true
++	}
++
+ 	// Start the new process and get its pid.
+ 	pid, err := c.Execute(conf, e)
+ 	if err != nil {
