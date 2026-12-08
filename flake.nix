@@ -23,7 +23,13 @@
         passt = final.callPackage ./passt.nix { inherit (prev) passt; };
       };
       perSystem =
-        { config, pkgs, ... }:
+        {
+          config,
+          pkgs,
+          lib,
+          system,
+          ...
+        }:
         {
           packages =
             let
@@ -35,6 +41,9 @@
               iron-proxy = pkgs.callPackage ./iron-proxy.nix { };
               passt = pkgs.callPackage ./passt.nix { };
               default = sbx-gvisor;
+            }
+            // lib.optionalAttrs (system == "x86_64-linux") {
+              sbx-win-vm = pkgs.callPackage ./vm/windows/package.nix { inherit sbx-run; };
             };
           shelly.shells.default = {
             inputsFrom = [ config.packages.default ];
