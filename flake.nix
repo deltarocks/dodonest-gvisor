@@ -38,12 +38,14 @@
             in
             {
               inherit sbx-gvisor sbx-run;
+              sbx-guestfs = pkgs.callPackage ./sbx-guestfs/package.nix { };
               iron-proxy = pkgs.callPackage ./iron-proxy.nix { };
               passt = pkgs.callPackage ./passt.nix { };
               default = sbx-gvisor;
             }
             // lib.optionalAttrs (system == "x86_64-linux") {
               sbx-win-vm = pkgs.callPackage ./vm/windows/package.nix { inherit sbx-run; };
+              sbx-guestfs-windows = pkgs.pkgsCross.mingwW64.callPackage ./sbx-guestfs/package.nix { };
             };
           shelly.shells.default = {
             inputsFrom = [ config.packages.default ];
