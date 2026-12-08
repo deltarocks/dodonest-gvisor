@@ -231,6 +231,7 @@ pub struct LocalFsBackend {
     read_only: bool,
     /// Case rule of name lookups in the share root.
     case_sensitive: bool,
+    fold: bool,
     /// The share root's filesystem stores extended attributes.
     eas: bool,
     /// The share root's filesystem clones ranges between files.
@@ -296,6 +297,7 @@ impl LocalFsBackend {
             root_dev,
             read_only: false,
             case_sensitive,
+            fold: false,
             eas,
             block_cloning,
             #[cfg(target_os = "linux")]
@@ -347,6 +349,14 @@ impl LocalFsBackend {
     #[must_use]
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn case_insensitive(mut self) -> Self {
+        self.fold = true;
+        self.case_sensitive = false;
         self
     }
 
@@ -490,11 +500,14 @@ impl LocalFsBackend {
     /// path.
     async fn locate(&self, path: &SmbPath, follow_last: bool) -> io::Result<Located> {
         #[cfg(target_os = "linux")]
-        if let Some(store) = self.store.clone() {
+        if self.store.is_some() || self.fold {
             let root = Arc::clone(&self.root);
             let rel = to_rel_path(path);
-            return spawn_blocking(move || match store.key() {
-                Some(key) => resolve(&root, &rel, key, follow_last),
+            let store = self.store.clone();
+            let fold = self.fold;
+            return spawn_blocking(move || match store.as_ref().and_then(|s| s.key()) {
+                Some(key) => resolve(&root, &rel, key, follow_last, fold),
+                None if fold => resolve(&root, &rel, (u64::MAX, u64::MAX), follow_last, fold),
                 None => Ok(Located {
                     base: root,
                     rel,
@@ -635,6 +648,7 @@ fn resolve(
     rel: &Path,
     store: (u64, u64),
     follow_last: bool,
+    fold: bool,
 ) -> io::Result<Located> {
     use std::collections::VecDeque;
     use std::ffi::{OsStr, OsString};
@@ -665,7 +679,7 @@ fn resolve(
         })
         .collect();
     let mut links = 0;
-    while let Some(name) = pending.pop_front() {
+    while let Some(mut name) = pending.pop_front() {
         if name == ".." {
             if keys.len() == 1 {
                 return Err(escape());
@@ -687,6 +701,13 @@ fn resolve(
         }
         let st = match rustix::fs::statat(&*top, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => Some(st),
+            Err(rustix::io::Errno::NOENT) if fold => match fold_name(&top, &name)? {
+                Some(found) => {
+                    name = found;
+                    Some(rustix::fs::statat(&*top, &name, AtFlags::SYMLINK_NOFOLLOW)?)
+                }
+                None => None,
+            },
             Err(rustix::io::Errno::NOENT) => None,
             Err(e) => return Err(e.into()),
         };
@@ -735,6 +756,36 @@ fn resolve(
         rel: PathBuf::from("."),
         checked: true,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn fold_name(dir: &Dir, name: &std::ffi::OsStr) -> io::Result<Option<std::ffi::OsString>> {
+    use rustix::fs::{Mode, OFlags};
+    let Some(wanted) = name.to_str().map(str::to_lowercase) else {
+        return Ok(None);
+    };
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let entries = rustix::fs::Dir::read_from(&fd)?;
+    let mut found: Option<std::ffi::OsString> = None;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(entry_name) = std::str::from_utf8(entry.file_name().to_bytes()) else {
+            continue;
+        };
+        if entry_name == "." || entry_name == ".." || entry_name.to_lowercase() != wanted {
+            continue;
+        }
+        let candidate = std::ffi::OsString::from(entry_name);
+        if found.as_ref().is_none_or(|f| candidate < *f) {
+            found = Some(candidate);
+        }
+    }
+    Ok(found)
 }
 
 /// Runs in [`resolve`] before it goes up a directory.
@@ -1304,6 +1355,7 @@ fn list_entries(
     hidden: Option<(u64, u64)>,
     hidden_name: Option<(&str, bool)>,
     eas: bool,
+    fold: bool,
 ) -> io::Result<Vec<SmbDirEntry>> {
     #[cfg(windows)]
     let held = dir.pin()?;
@@ -1319,7 +1371,7 @@ fn list_entries(
     } else {
         Default::default()
     };
-    let pattern = pattern.map(|p| Pattern::new(p, !volume::is_case_sensitive(dir)));
+    let pattern = pattern.map(|p| Pattern::new(p, fold || !volume::is_case_sensitive(dir)));
     let mut out = Vec::new();
     for entry in dir.entries()? {
         let entry = entry?;
@@ -1669,6 +1721,7 @@ impl LocalFsBackend {
                 dir_handle: Arc::new(dir_handle),
                 read_only,
                 eas: self.eas,
+                fold: self.fold,
                 #[cfg(target_os = "linux")]
                 open: self.streams.clone(),
                 #[cfg(target_os = "linux")]
@@ -1705,6 +1758,7 @@ impl LocalFsBackend {
                         dir_handle: Arc::new(dir_handle),
                         read_only,
                         eas: self.eas,
+                        fold: self.fold,
                         #[cfg(target_os = "linux")]
                         open: self.streams.clone(),
                         #[cfg(target_os = "linux")]
@@ -2420,6 +2474,7 @@ enum LocalHandle {
         read_only: bool,
         /// The share stores extended attributes.
         eas: bool,
+        fold: bool,
         /// The named streams open through the backend.
         #[cfg(target_os = "linux")]
         open: Option<Arc<super::open_streams::OpenStreams>>,
@@ -2725,12 +2780,13 @@ impl Handle for LocalHandle {
                 dir_handle,
                 root_dev,
                 eas,
+                fold,
                 #[cfg(windows)]
                 trash,
                 ..
             } => {
                 let dir_handle = Arc::clone(dir_handle);
-                let (root_dev, eas) = (*root_dev, *eas && ea_size);
+                let (root_dev, eas, fold) = (*root_dev, *eas && ea_size, *fold);
                 let pat = pattern.map(|s| s.to_owned());
                 #[cfg(target_os = "linux")]
                 let store = self.store();
@@ -2752,6 +2808,7 @@ impl Handle for LocalHandle {
                         hidden,
                         hidden_name,
                         eas,
+                        fold,
                     )
                 })
                 .await
@@ -3440,6 +3497,56 @@ pub(super) mod tests {
         assert_eq!(all.len(), 4);
 
         dir_h.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn case_insensitive_finds_names_in_any_case() {
+        let td = tempdir().unwrap();
+        std::fs::create_dir(td.path().join("Src")).unwrap();
+        std::fs::write(td.path().join("Src/Main.rs"), b"main").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap().case_insensitive();
+        assert!(!backend.capabilities().case_sensitive);
+
+        let h = open_ro(&backend, "SRC/MAIN.RS").await;
+        assert_eq!(&h.read(0, 16).await.unwrap()[..], b"main");
+        h.close().await.unwrap();
+
+        let opts = OpenOptions {
+            intent: OpenIntent::OverwriteOrCreate,
+            ..opts_create()
+        };
+        let h = backend.open(&p("src/MAIN.rs"), opts).await.unwrap().0;
+        h.write(0, b"again").await.unwrap();
+        h.close().await.unwrap();
+        let names: Vec<_> = std::fs::read_dir(td.path().join("Src"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Main.rs"]);
+        assert_eq!(std::fs::read(td.path().join("Src/Main.rs")).unwrap(), b"again");
+
+        let h = backend.open(&p("sRc/New.txt"), opts_create()).await.unwrap().0;
+        h.close().await.unwrap();
+        assert!(td.path().join("Src/New.txt").exists());
+
+        let dir_h = backend.open(&p("SRC"), opts_open_dir()).await.unwrap().0;
+        let found = dir_h.list_dir(Some("MAIN.*")).await.unwrap();
+        let names: Vec<_> = found.iter().map(|e| e.info.name.as_str()).collect();
+        assert_eq!(names, ["Main.rs"]);
+        dir_h.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn case_sensitive_by_default_on_a_case_sensitive_host() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("Main.rs"), b"main").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        if !backend.capabilities().case_sensitive {
+            return;
+        }
+        assert!(backend.open(&p("MAIN.RS"), opts_open_ro()).await.is_err());
     }
 
     #[cfg(windows)]

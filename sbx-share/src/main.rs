@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
 		.with_writer(std::io::stderr)
 		.init();
 	let cli = Cli::parse();
-	let backend = LocalFsBackend::new(&cli.dir)?.watch_host_changes(true);
+	let backend = LocalFsBackend::new(&cli.dir)?.watch_host_changes(true).case_insensitive();
 	let share = Share::new(cli.share, backend)
 		.user(cli.user.clone(), Access::ReadWrite)
 		.leases(cli.leases)
