@@ -12,8 +12,10 @@ usage: sbx-win-vm DIR COMMAND [ARGS]
 
   create ISO [--user NAME] [--computer NAME] [--image NAME]
   install                      boot the ISO with the answer file (foreground)
-  run [--share DIR] [--smb] [--virtiofs]
-                               boot the installed system (foreground)
+  run [--share DIR] [--smb] [--virtiofs] [--serial SOCKET]
+                               boot the installed system (foreground);
+                               --serial adds the virtio-serial port
+                               org.remowt.agent on a listening unix socket
   wait-ready [SECONDS]         wait until SSH answers and first boot is done
   ssh [COMMAND...]             run a command in the guest (PowerShell)
   scp-to GUEST_DIR FILE...     copy files into the guest
@@ -149,12 +151,13 @@ create() {
 vm() {
 	local mode=$1
 	shift
-	local share='' smb=0 virtiofs=0
+	local share='' smb=0 virtiofs=0 serial=''
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--share) share=$(realpath "$2"); shift 2 ;;
 		--smb) smb=1; shift ;;
 		--virtiofs) virtiofs=1; shift ;;
+		--serial) serial=$(realpath -m "$2"); shift 2 ;;
 		*) usage ;;
 		esac
 	done
@@ -177,6 +180,12 @@ vm() {
 		virtiofsd --socket-path="$dir/run/virtiofs.sock" --shared-dir="$share" --sandbox=none --cache=auto \
 			>"$dir/run/virtiofsd.log" 2>&1 &
 		extra+=(-chardev "socket,id=fs0,path=$dir/run/virtiofs.sock" -device vhost-user-fs-pci,chardev=fs0,tag=ws)
+	fi
+	if [ -n "$serial" ]; then
+		[ ! -S "$serial" ] || unlink "$serial"
+		extra+=(-device virtio-serial-pci,id=vser0
+			-chardev "socket,id=agent,path=$serial,server=on,wait=off"
+			-device virtserialport,bus=vser0.0,chardev=agent,name=org.remowt.agent)
 	fi
 	if [ -n "$share" ] && [ "$smb" = 1 ]; then
 		smb_conf "$share"
