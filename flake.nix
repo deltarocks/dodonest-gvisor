@@ -39,6 +39,7 @@
             {
               inherit sbx-gvisor sbx-run;
               sbx-guestfs = pkgs.callPackage ./sbx-guestfs/package.nix { };
+              sbx-share = pkgs.callPackage ./sbx-share/package.nix { };
               iron-proxy = pkgs.callPackage ./iron-proxy.nix { };
               passt = pkgs.callPackage ./passt.nix { };
               default = sbx-gvisor;

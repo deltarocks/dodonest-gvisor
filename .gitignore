@@ -3,3 +3,4 @@
 /.direnv
 /sbx-run/target
 /sbx-guestfs/target
+/sbx-share/target
