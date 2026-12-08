@@ -845,8 +845,6 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smb-server"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75402b585527822fb3480c80104f4539aa8b2a71e86b07989530b0d13a75fd8f"
 dependencies = [
  "aes",
  "aes-gcm",

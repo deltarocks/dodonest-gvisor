@@ -4,3 +4,4 @@
 /sbx-run/target
 /sbx-guestfs/target
 /sbx-share/target
+/vendor/smb-server/target
