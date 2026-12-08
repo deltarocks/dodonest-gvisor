@@ -2,6 +2,7 @@
   lib,
   buildGo127Module,
   sbx-run,
+  sbx-egress,
 }:
 buildGo127Module (finalAttrs: {
   pname = "sbx-gvisor";
@@ -76,6 +77,7 @@ buildGo127Module (finalAttrs: {
     install -m755 sidecars/fdparking $libexec/gvisor-bin/runsc-fd-parking
     ln -s ../libexec/sbx-gvisor/sbx-runsc $out/bin/sbx-runsc
     ln -s ${lib.getExe sbx-run} $out/bin/sbx-run
+    ln -s ${lib.getExe sbx-egress} $out/bin/sbx-egress
   '';
 
   meta = {

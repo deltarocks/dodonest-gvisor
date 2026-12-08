@@ -18,6 +18,7 @@
       imports = [ inputs.shelly.flakeModule ];
       flake.overlays.default = final: prev: {
         sbx-run = final.pkgsStatic.callPackage ./sbx-run/package.nix { };
+        sbx-egress = final.callPackage ./sbx-egress/package.nix { };
         sbx-gvisor = final.callPackage ./package.nix { };
         iron-proxy = final.callPackage ./iron-proxy.nix { };
         passt = final.callPackage ./passt.nix { inherit (prev) passt; };
@@ -34,10 +35,11 @@
           packages =
             let
               sbx-run = pkgs.pkgsStatic.callPackage ./sbx-run/package.nix { };
-              sbx-gvisor = pkgs.callPackage ./package.nix { inherit sbx-run; };
+              sbx-egress = pkgs.callPackage ./sbx-egress/package.nix { };
+              sbx-gvisor = pkgs.callPackage ./package.nix { inherit sbx-run sbx-egress; };
             in
             {
-              inherit sbx-gvisor sbx-run;
+              inherit sbx-gvisor sbx-run sbx-egress;
               sbx-guestfs = pkgs.callPackage ./sbx-guestfs/package.nix { };
               sbx-share = pkgs.callPackage ./sbx-share/package.nix { };
               iron-proxy = pkgs.callPackage ./iron-proxy.nix { };

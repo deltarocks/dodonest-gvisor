@@ -2,6 +2,7 @@
 /result-*
 /.direnv
 /sbx-run/target
+/sbx-egress/sbx-egress
 /sbx-guestfs/target
 /sbx-share/target
 /vendor/smb-server/target
