@@ -1,18 +1,22 @@
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+use crate::linked::{Linked, Mapping, matching, parse_mappings, unc_nt};
 
 type CreateBindLink = unsafe extern "system" fn(*const u16, *const u16, u32, u32, *const *const u16) -> i32;
 type RemoveBindLink = unsafe extern "system" fn(*const u16) -> i32;
 type BfSetupFilter =
 	unsafe extern "system" fn(*mut c_void, u32, *const u16, *const u16, *const *const u16, u32) -> i32;
 type BfRemoveMapping = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+type BfGetMappings = unsafe extern "system" fn(u32, *mut c_void, *const u16, *mut c_void, *mut u32, *mut c_void) -> i32;
 
 const BINDFLT_FLAG_USE_CURRENT_SILO_MAPPING: u32 = 0x4;
+const BINDFLT_GET_MAPPINGS_FLAG_VOLUME: u32 = 0x1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +31,7 @@ struct Functions {
 	remove: Option<RemoveBindLink>,
 	setup: Option<BfSetupFilter>,
 	unmap: Option<BfRemoveMapping>,
+	get_mappings: Option<BfGetMappings>,
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -45,13 +50,14 @@ fn functions() -> Result<&'static Functions> {
 		let remove = find(b"RemoveBindLink\0").map(|f| std::mem::transmute::<_, RemoveBindLink>(f));
 		let setup = find(b"BfSetupFilter\0").map(|f| std::mem::transmute::<_, BfSetupFilter>(f));
 		let unmap = find(b"BfRemoveMapping\0").map(|f| std::mem::transmute::<_, BfRemoveMapping>(f));
+		let get_mappings = find(b"BfGetMappings\0").map(|f| std::mem::transmute::<_, BfGetMappings>(f));
 		let forced = std::env::var("SBX_GUESTFS_API").is_ok_and(|v| v == "bf-setup-filter");
 		let api = match (create, remove, setup, unmap) {
 			(Some(_), Some(_), _, _) if !forced => Api::CreateBindLink,
 			(_, _, Some(_), Some(_)) => Api::BfSetupFilter,
 			_ => return None,
 		};
-		Some(Functions { api, create, remove, setup, unmap })
+		Some(Functions { api, create, remove, setup, unmap, get_mappings })
 	});
 	match found {
 		Some(f) => Ok(f),
@@ -64,10 +70,14 @@ pub fn api() -> Result<Api> {
 }
 
 fn check(hr: i32, what: &str, path: &Path) -> Result<()> {
-	if hr < 0 {
-		bail!("{what} {} failed: 0x{:08X}", path.display(), hr as u32);
+	if hr >= 0 {
+		return Ok(());
 	}
-	Ok(())
+	let context = format!("{what} {} failed: 0x{:08X}", path.display(), hr as u32);
+	match hr as u32 {
+		hr if hr & 0xFFFF_0000 == 0x8007_0000 => Err(crate::share::os_failure((hr & 0xFFFF) as i32, context)),
+		_ => Err(anyhow::anyhow!(context)),
+	}
 }
 
 pub fn create(virtual_path: &Path, backing_path: &Path, exceptions: &[&Path]) -> Result<Api> {
@@ -109,4 +119,144 @@ pub fn remove(virtual_path: &Path) -> Result<bool> {
 	}
 	check(hr, "removing the bind link", virtual_path)?;
 	Ok(true)
+}
+
+fn from_wide(buf: &[u16]) -> String {
+	let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+	String::from_utf16_lossy(&buf[..end])
+}
+
+fn volume_of(path: &Path) -> Option<(String, String)> {
+	use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceW};
+	let path_w = wide(path.as_os_str());
+	let mut volume = [0u16; 512];
+	if unsafe { GetVolumePathNameW(path_w.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+		return None;
+	}
+	let volume = from_wide(&volume);
+	let mut name = [0u16; 128];
+	if unsafe { GetVolumeNameForVolumeMountPointW(wide(OsStr::new(&volume)).as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+		return None;
+	}
+	let name = from_wide(&name);
+	let short = name.strip_prefix(r"\\?\")?.trim_end_matches('\\');
+	let mut device = [0u16; 512];
+	if unsafe { QueryDosDeviceW(wide(OsStr::new(short)).as_ptr(), device.as_mut_ptr(), device.len() as u32) } == 0 {
+		return None;
+	}
+	Some((volume, from_wide(&device)))
+}
+
+pub fn nt_path(path: &Path) -> Option<String> {
+	if let Some(nt) = path.to_str().and_then(unc_nt) {
+		return Some(nt);
+	}
+	let absolute = std::path::absolute(path).ok()?;
+	let (volume, device) = volume_of(absolute.parent().unwrap_or(&absolute))?;
+	let rest = absolute.to_str()?.get(volume.len()..)?.trim_end_matches('\\');
+	Some(if rest.is_empty() { device } else { format!(r"{device}\{rest}") })
+}
+
+pub fn mappings(volume: &Path) -> Result<Option<Vec<Mapping>>> {
+	let Some(get) = functions()?.get_mappings else {
+		return Ok(None);
+	};
+	let volume_w = wide(volume.as_os_str());
+	let mut buf = vec![0u8; 4096];
+	for _ in 0..4 {
+		let mut size = buf.len() as u32;
+		let hr = unsafe {
+			get(
+				BINDFLT_GET_MAPPINGS_FLAG_VOLUME,
+				std::ptr::null_mut(),
+				volume_w.as_ptr(),
+				std::ptr::null_mut(),
+				&mut size,
+				buf.as_mut_ptr().cast(),
+			)
+		};
+		match hr as u32 {
+			0..0x8000_0000 => {
+				buf.truncate(size as usize);
+				return Ok(Some(parse_mappings(&buf)?));
+			}
+			0x8007_007A | 0x8007_00EA => buf.resize((size as usize).max(buf.len() * 2), 0),
+			0x801F_0015 => return Ok(Some(Vec::new())),
+			other => bail!("BfGetMappings {} failed: 0x{other:08X}", volume.display()),
+		}
+	}
+	bail!("BfGetMappings {} keeps asking for a larger buffer", volume.display())
+}
+
+pub fn volume_serial(path: &Path) -> Option<u32> {
+	use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+	use windows_sys::Win32::Storage::FileSystem::{
+		BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+		FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+	};
+	let path_w = wide(path.as_os_str());
+	let handle = unsafe {
+		CreateFileW(
+			path_w.as_ptr(),
+			0,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			std::ptr::null(),
+			OPEN_EXISTING,
+			FILE_FLAG_BACKUP_SEMANTICS,
+			std::ptr::null_mut(),
+		)
+	};
+	if handle == INVALID_HANDLE_VALUE {
+		return None;
+	}
+	let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+	let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+	unsafe { CloseHandle(handle) };
+	(ok != 0).then_some(info.dwVolumeSerialNumber)
+}
+
+pub fn linked(root: &Path, backing: &Path, owned: &[PathBuf]) -> Linked {
+	let Ok(root) = std::path::absolute(root) else {
+		return Linked::Unknown(format!("{} has no absolute form", root.display()));
+	};
+	let (Some(root_nt), Some((volume, _))) = (nt_path(&root), root.parent().and_then(volume_of)) else {
+		return Linked::Unknown(format!("{} has no device path", root.display()));
+	};
+	let list = match mappings(Path::new(&volume)) {
+		Ok(Some(list)) => list,
+		Ok(None) => return Linked::Unknown("bindfltapi.dll has no BfGetMappings".to_owned()),
+		Err(e) => return Linked::Unknown(format!("{e:#}")),
+	};
+	let state = matching(&list, &root_nt, nt_path(backing).as_deref());
+	if state != Linked::Correct {
+		return state;
+	}
+	let Some(local) = root.parent().and_then(volume_serial) else {
+		return Linked::Unknown(format!("the volume of {} cannot be read", root.display()));
+	};
+	match owned.iter().find(|dir| volume_serial(dir) != Some(local)) {
+		Some(dir) => Linked::Other(format!("missing the exception {}", dir.display())),
+		None => Linked::Correct,
+	}
+}
+
+pub fn guard(root: &Path, on: bool) -> Result<()> {
+	let mut icacls = std::process::Command::new("icacls.exe");
+	icacls.arg(root);
+	if on {
+		icacls.args(["/deny", "*S-1-1-0:(WD,AD)"]);
+	} else {
+		icacls.args(["/remove:d", "*S-1-1-0"]);
+	}
+	let output = icacls.stdin(std::process::Stdio::null()).output()?;
+	if !output.status.success() {
+		bail!(
+			"icacls {} {} failed ({}): {}",
+			root.display(),
+			if on { "/deny" } else { "/remove:d" },
+			output.status,
+			String::from_utf8_lossy(&output.stdout).trim()
+		);
+	}
+	Ok(())
 }

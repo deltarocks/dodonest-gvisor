@@ -41,6 +41,23 @@ pub const TRANSIENT_ERRORS: [i32; 6] = [
 	rustix::io::Errno::CONNRESET.raw_os_error(),
 ];
 
+#[cfg(windows)]
+pub const CREDENTIAL_ERRORS: [i32; 2] = [
+	windows_sys::Win32::Foundation::ERROR_LOGON_FAILURE as i32,
+	windows_sys::Win32::Foundation::ERROR_ACCOUNT_LOCKED_OUT as i32,
+];
+
+#[cfg(target_os = "linux")]
+pub const CREDENTIAL_ERRORS: [i32; 3] = [
+	rustix::io::Errno::ACCESS.raw_os_error(),
+	rustix::io::Errno::KEYEXPIRED.raw_os_error(),
+	rustix::io::Errno::KEYREJECTED.raw_os_error(),
+];
+
+pub fn credential_error(error: &std::io::Error) -> bool {
+	error.raw_os_error().is_some_and(|code| CREDENTIAL_ERRORS.contains(&code))
+}
+
 pub fn os_code(error: &anyhow::Error) -> Option<i32> {
 	error.chain().find_map(|e| e.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error)
 }
@@ -49,7 +66,7 @@ pub fn failure(what: &str, error: &anyhow::Error) -> serde_json::Value {
 	serde_json::json!({ "failed": what, "code": os_code(error), "message": format!("{error:#}") })
 }
 
-fn os_failure(code: i32, context: String) -> anyhow::Error {
+pub(crate) fn os_failure(code: i32, context: String) -> anyhow::Error {
 	anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context(context)
 }
 

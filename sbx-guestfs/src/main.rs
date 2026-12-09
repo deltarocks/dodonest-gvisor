@@ -115,8 +115,8 @@ fn main() -> Result<()> {
 			Err(e) => return failed("unmap", e),
 		},
 		Command::Apply(args) => {
-			let api = layout::apply(&args.into())?;
-			print(&Event::Applied { api })?;
+			let applied = layout::apply(&args.into())?;
+			print(&Event::from(applied))?;
 		}
 		Command::Remove(args) => {
 			let removed = layout::remove(&args.into())?;
@@ -124,13 +124,9 @@ fn main() -> Result<()> {
 		}
 		Command::Watch { layout: args, apply, poll_ms, share_check_ms, seconds } => {
 			let layout: Layout = args.into();
-			if apply {
-				let api = layout::apply(&layout)?;
-				print(&Event::Applied { api })?;
-			}
 			let (tx, rx) = mpsc::channel();
 			let _watch =
-				layout::watch(layout, tx, Duration::from_millis(poll_ms), Duration::from_millis(share_check_ms))?;
+				layout::watch(layout, tx, Duration::from_millis(poll_ms), Duration::from_millis(share_check_ms), apply)?;
 			let deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
 			loop {
 				let timeout = match deadline {
