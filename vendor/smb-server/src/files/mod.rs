@@ -32,6 +32,7 @@ pub(crate) use table::{
 };
 #[cfg(test)]
 pub(crate) use watch::MAX_WATCHES_PER_CONNECTION;
+pub use watch::HostChange;
 pub(crate) use watch::{
     Answer, CONTENT_CHANGED, Change, EA_CHANGED, NotifyBudget, STREAM_BASE_CHANGED, STREAM_CHANGED,
     WatchReg, WatchTable,

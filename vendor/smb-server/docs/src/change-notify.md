@@ -22,3 +22,27 @@ On Linux, `LocalFsBackend` watches via inotify:
 - Call `.watch_host_changes(false)` on the backend to disable host watching.
 
 On other platforms, only changes made through the server are reported.
+
+## Changes the embedder reports
+
+An embedder that watches the shared directory itself, for example to see changes anywhere below a folder without the 4096-watch limit, turns the backend's watching off and reports what it saw through the `ConfigHandle`:
+
+```rust
+let backend = LocalFsBackend::new("/srv/project")?.watch_host_changes(false);
+config
+    .report_host_changes(
+        "project",
+        &[
+            HostChange::Added { path: "src\\new.rs".parse()?, directory: Some(false) },
+            HostChange::Renamed { from: "a.txt".parse()?, to: "b.txt".parse()?, directory: Some(false) },
+        ],
+    )
+    .await?;
+```
+
+- Each change reaches the watches of its folder, and subtree watches of any folder above it, whose filter matches, on every connection, as if it was made through the server.
+- `directory` decides which watches hear of a name change: those for folder names or for file names. `None` reaches both.
+- `Modified` matches the filter of a write (`SIZE`, `LAST_WRITE`, `ATTRIBUTES`).
+- A rename within one folder is reported as the old and the new name, one into another folder as removed and added, and watches of a renamed folder follow it.
+- Both calls return once every watch they reached is settled: a request that was waiting on it has taken its answer, which then goes out on that request's connection, or no request waits and the watch keeps the changes for the next one. They do not wait for the client to receive or act on the answer.
+- `report_host_changes_lost(share)` tells every watch of the share that changes were lost, as when the embedder's own watch overflowed: each answers its next request with `STATUS_NOTIFY_ENUM_DIR`, and clients read the folder again.

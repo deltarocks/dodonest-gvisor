@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use smb_server::{Access, LocalFsBackend, Share, SmbServer};
 
+mod notify;
+
 #[derive(Parser)]
 #[command(version, about = "Serve one directory to one VM over SMB")]
 struct Cli {
@@ -22,6 +24,8 @@ struct Cli {
 	user: String,
 	#[arg(long)]
 	leases: bool,
+	#[arg(long)]
+	watch_host: bool,
 }
 
 fn secret(value: Result<String, std::env::VarError>) -> Result<String> {
@@ -44,7 +48,7 @@ fn inside(path: &Path, dir: &Path) -> Result<bool> {
 	Ok(false)
 }
 
-fn backend(dir: &Path, state_dir: &Path) -> Result<LocalFsBackend> {
+fn backend(dir: &Path, state_dir: &Path, watch_host: bool) -> Result<LocalFsBackend> {
 	if !state_dir.is_dir() {
 		bail!("the state directory {} is not a directory", state_dir.display());
 	}
@@ -63,7 +67,7 @@ fn backend(dir: &Path, state_dir: &Path) -> Result<LocalFsBackend> {
 	}
 	LocalFsBackend::new(dir)
 		.with_context(|| format!("serving {}", dir.display()))?
-		.watch_host_changes(true)
+		.watch_host_changes(watch_host)
 		.case_insensitive()
 		.stream_store(&streams)
 		.with_context(|| format!("keeping named streams in {}", streams.display()))
@@ -77,7 +81,9 @@ async fn main() -> Result<()> {
 		.init();
 	let cli = Cli::parse();
 	let secret = secret(std::env::var("SBX_SHARE_SECRET"))?;
-	let backend = backend(&cli.dir, &cli.state_dir)?;
+	let backend = backend(&cli.dir, &cli.state_dir, cli.watch_host)?;
+	let notify = notify::bind(&cli.state_dir.join("notify.sock"))?;
+	let share_name = cli.share.clone();
 	let share = Share::new(cli.share, backend)
 		.user(cli.user.clone(), Access::ReadWrite)
 		.leases(cli.leases)
@@ -90,6 +96,9 @@ async fn main() -> Result<()> {
 		.share(share)
 		.build()?;
 	server.bind().await?;
+	let (notices, received) = tokio::sync::mpsc::unbounded_channel();
+	tokio::spawn(notify::listen(notify, cli.dir.clone(), notices));
+	tokio::spawn(notify::apply(received, server.config_handle(), share_name));
 	eprintln!("serving {} on {}", cli.dir.display(), cli.listen);
 	tokio::select! {
 		served = server.serve() => served?,
@@ -189,12 +198,12 @@ mod tests {
 		std::fs::create_dir(served.join("sub")).unwrap();
 		std::os::unix::fs::symlink(served.join("sub"), scratch.0.join("alias")).unwrap();
 		for state in [served.clone(), served.join("sub"), scratch.0.join("alias")] {
-			let error = backend(&served, &state).err().unwrap_or_else(|| panic!("{} accepted", state.display()));
+			let error = backend(&served, &state, false).err().unwrap_or_else(|| panic!("{} accepted", state.display()));
 			assert!(format!("{error:#}").contains("lies in the served directory"), "{error:#}");
 		}
-		assert!(backend(&served, &scratch.0.join("missing")).is_err());
+		assert!(backend(&served, &scratch.0.join("missing"), false).is_err());
 		std::os::unix::fs::symlink(&served, scratch.state().join("streams")).unwrap();
-		let error = backend(&served, &scratch.state()).err().expect("a streams link into the served tree accepted");
+		let error = backend(&served, &scratch.state(), false).err().expect("a streams link into the served tree accepted");
 		assert!(format!("{error:#}").contains("lies in the served directory"), "{error:#}");
 		assert_eq!(std::fs::read_dir(&served).unwrap().count(), 1);
 		assert!(std::fs::read_dir(served.join("sub")).unwrap().next().is_none());
@@ -207,7 +216,7 @@ mod tests {
 		std::fs::write(served.join("f.txt"), b"from the host").unwrap();
 		std::fs::create_dir(served.join("d")).unwrap();
 		let before = tree(&served);
-		let backend = backend(&served, &scratch.state()).unwrap();
+		let backend = backend(&served, &scratch.state(), false).unwrap();
 		let streams = scratch.state().join("streams");
 		assert_eq!(std::fs::metadata(&streams).unwrap().permissions().mode() & 0o777, 0o700);
 

@@ -151,6 +151,59 @@ async fn a_tree_watch_names_nested_changes_and_a_plain_watch_sees_only_its_entri
 }
 
 #[tokio::test]
+async fn host_changes_the_embedder_reports_complete_a_waiting_tree_watch() {
+    let td = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(td.path().join("d").join("sub")).unwrap();
+    let backend = smb_server::LocalFsBackend::new(td.path())
+        .expect("backend")
+        .watch_host_changes(false);
+    let share = Share::new("share", backend).public();
+    let srv = Server::start(SmbServer::builder().user(USER, PASSWORD).share(share)).await;
+    let mut watcher = srv.client().await;
+    let dir = watcher.open_dir("d").await;
+    let mid = arm(&mut watcher, dir, 4096, NAMES, true).await;
+    std::fs::write(td.path().join("d").join("sub").join("new.txt"), b"x").unwrap();
+    std::fs::rename(
+        td.path().join("d").join("sub"),
+        td.path().join("d").join("moved"),
+    )
+    .unwrap();
+    srv.config
+        .report_host_changes(
+            "share",
+            &[
+                smb_server::HostChange::Added {
+                    path: "d\\sub\\new.txt".parse().unwrap(),
+                    directory: Some(false),
+                },
+                smb_server::HostChange::Renamed {
+                    from: "d\\sub".parse().unwrap(),
+                    to: "d\\moved".parse().unwrap(),
+                    directory: Some(true),
+                },
+            ],
+        )
+        .await
+        .expect("a known share");
+    assert_eq!(
+        wait_notify(&mut watcher, mid, 4096).await,
+        (
+            STATUS_SUCCESS,
+            vec![added("sub\\new.txt"), old_name("sub"), new_name("moved")]
+        )
+    );
+
+    let mid = arm(&mut watcher, dir, 4096, NAMES, true).await;
+    srv.config
+        .report_host_changes_lost("share")
+        .await
+        .expect("a known share");
+    let (status, entries) = wait_notify(&mut watcher, mid, 4096).await;
+    assert_eq!((status, entries), (STATUS_NOTIFY_ENUM_DIR, vec![]));
+    assert!(srv.config.report_host_changes_lost("other").await.is_err());
+}
+
+#[tokio::test]
 async fn too_many_changes_between_requests_answer_enum_dir() {
     let (srv, _td) = server().await;
     let mut watcher = srv.client().await;

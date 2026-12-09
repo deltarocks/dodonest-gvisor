@@ -26,5 +26,7 @@ server.serve().await?;
 | `revoke_share_user(share, user)` | Revokes a user's access and closes their tree connections and open handles on that share |
 | `set_share_mode(share, ShareMode)` | Changes the share's access mode and closes its tree connections. Switching a share with listed users to a public mode fails |
 | `set_max_opens_per_connection(n)` | Updates the per-connection open-handle limit; already open handles stay open |
+| `report_host_changes(share, changes)` | Reports changes made outside the server to the share's watches; see [change notifications](change-notify.md#changes-the-embedder-reports) |
+| `report_host_changes_lost(share)` | Tells the share's watches that such changes were lost; each answers `STATUS_NOTIFY_ENUM_DIR` |
 
 Any call that disconnects a user also closes their [disconnected durable handles](durable-handles.md).

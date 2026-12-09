@@ -515,6 +515,53 @@ impl ConfigHandle {
         self.state.shares.insert(binding).await
     }
 
+    /// Reports changes made to the files of share `name` outside the
+    /// server, as by another program on the host, and completes the
+    /// CHANGE_NOTIFY requests of the watches they reach, on every
+    /// connection: a watch of the changed entry's directory, or a tree watch
+    /// of a directory above it, whose filter matches. An embedder whose
+    /// backend does not watch the share
+    /// ([`crate::LocalFsBackend::watch_host_changes`] off) reports changes
+    /// it saw itself here; see [`HostChange`] for how each is reported.
+    /// Returns once every watch the changes reached is settled: a request
+    /// that was waiting on it has taken its answer, whose response then
+    /// goes out on that request's connection, or, with no request waiting,
+    /// the watch holds the changes for its next one.
+    pub async fn report_host_changes(
+        &self,
+        name: &str,
+        changes: &[crate::HostChange],
+    ) -> Result<(), ConfigError> {
+        let share = self
+            .state
+            .shares
+            .find(name)
+            .await
+            .ok_or_else(|| ConfigError::UnknownShare(name.to_string()))?;
+        for watch in share.watches.report_host(changes) {
+            watch.settle().await;
+        }
+        Ok(())
+    }
+
+    /// Tells the watches of share `name` that changes made outside the
+    /// server were lost, as when an embedder's own watch overflowed: every
+    /// watch drops what it buffered and answers its next request with
+    /// STATUS_NOTIFY_ENUM_DIR, so clients read the share again. Returns once
+    /// every watch is settled, as [`ConfigHandle::report_host_changes`] does.
+    pub async fn report_host_changes_lost(&self, name: &str) -> Result<(), ConfigError> {
+        let share = self
+            .state
+            .shares
+            .find(name)
+            .await
+            .ok_or_else(|| ConfigError::UnknownShare(name.to_string()))?;
+        for watch in share.watches.lose_all() {
+            watch.settle().await;
+        }
+        Ok(())
+    }
+
     pub async fn remove_share(&self, name: &str) -> Result<(), ConfigError> {
         validate_share_name(name)?;
         let removed = self

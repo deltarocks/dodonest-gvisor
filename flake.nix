@@ -55,6 +55,10 @@
               ${pkgs.bash}/bin/bash ${./vm/windows/tests/copy.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
               touch $out
             '';
+            sbx-share-notify = pkgs.runCommand "sbx-share-notify" { nativeBuildInputs = [ pkgs.samba pkgs.socat pkgs.coreutils ]; } ''
+              ${pkgs.bash}/bin/bash ${./sbx-share/tests/notify.sh} ${config.packages.sbx-share}/bin/sbx-share
+              touch $out
+            '';
             sbx-win-vm-time-sync = pkgs.runCommand "sbx-win-vm-time-sync" { nativeBuildInputs = [ pkgs.socat ]; } ''
               ${pkgs.bash}/bin/bash ${./vm/windows/tests/time-sync.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
               touch $out

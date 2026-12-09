@@ -15,7 +15,7 @@ use tokio::task::AbortHandle;
 
 use crate::backend::{DirChange, DirChangeKind, DirWatch, Handle};
 use crate::ntstatus;
-use crate::path::{SmbPath, is_valid_component, rebase};
+use crate::path::{SmbPath, is_valid_component, rebase, same_path};
 use crate::proto::messages::change_notify::{
     FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME,
     FILE_ACTION_RENAMED_OLD_NAME, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
@@ -74,6 +74,34 @@ pub(crate) struct Change<'a> {
     /// itself. The removal of an entry a rename replaced is not seen: the
     /// backend sees only the rename.
     pub seen: bool,
+}
+
+/// A change made to a share's files outside the server, which the
+/// embedder reports with [`crate::ConfigHandle::report_host_changes`]: by
+/// another program on the host, say, when the backend does not watch the
+/// share itself. `directory` tells whether the entry is a directory, and
+/// with it which watches hear of a name change: those of directory names or
+/// of file names. `None`, when the embedder does not know, reaches both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostChange {
+    /// `path` was created, or moved into the share.
+    Added {
+        path: SmbPath,
+        directory: Option<bool>,
+    },
+    /// `path` was deleted, or moved out of the share.
+    Removed {
+        path: SmbPath,
+        directory: Option<bool>,
+    },
+    /// The contents, size, times or attributes of `path` changed.
+    Modified { path: SmbPath },
+    /// `from` was renamed to `to`, both in the share.
+    Renamed {
+        from: SmbPath,
+        to: SmbPath,
+        directory: Option<bool>,
+    },
 }
 
 /// How a CHANGE_NOTIFY is answered.
@@ -553,6 +581,27 @@ impl Watch {
         lock(&self.state)
     }
 
+    /// True when nothing the watch holds waits on a request that is already
+    /// waiting: no request waits, the oldest one took what was buffered, or
+    /// the watch ended.
+    fn settled(&self) -> bool {
+        let state = self.state();
+        state.end.is_some()
+            || state.queue.is_empty()
+            || (state.entries.is_empty() && !state.overflow)
+    }
+
+    /// Waits until the watch is [`settled`](Watch::settled): a request
+    /// waiting when changes arrived takes them as its answer, or leaves.
+    pub(crate) async fn settle(&self) {
+        let mut changed = self.subscribe();
+        while !self.settled() {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     fn bump(&self) {
         self.changed.send_modify(|n| *n += 1);
     }
@@ -777,6 +826,94 @@ impl WatchTable {
         self.deliver(changes, |_, _| false);
     }
 
+    /// [`WatchTable::report`], returning the watches the changes reached.
+    fn report_reaching(&self, changes: &[Change<'_>]) -> Vec<Arc<Watch>> {
+        self.deliver(changes, |_, _| false)
+    }
+
+    /// Reports `changes` made outside the server as [`WatchTable::report`]
+    /// reports the server's own, in order: a rename within one directory as
+    /// RENAMED_OLD_NAME and RENAMED_NEW_NAME, one into another directory as
+    /// REMOVED and ADDED, as Windows does, and the watches of a renamed
+    /// directory, or of a directory below it, follow it. A modification
+    /// matches the filter of a write. Changes to the share root itself, and
+    /// renames to the same path, report nothing.
+    pub(crate) fn report_host(&self, changes: &[HostChange]) -> Vec<Arc<Watch>> {
+        let names = |directory: Option<bool>| match directory {
+            Some(true) => FILE_NOTIFY_CHANGE_DIR_NAME,
+            Some(false) => FILE_NOTIFY_CHANGE_FILE_NAME,
+            None => FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+        };
+        let mut pending: Vec<(SmbPath, u32, u32)> = Vec::new();
+        let mut reached: Vec<Arc<Watch>> = Vec::new();
+        let mut flush = |pending: &mut Vec<(SmbPath, u32, u32)>| {
+            let changes: Vec<Change<'_>> = pending
+                .iter()
+                .map(|(path, action, filter)| Change {
+                    path,
+                    stream: None,
+                    action: *action,
+                    filter: *filter,
+                    seen: true,
+                })
+                .collect();
+            for watch in self.report_reaching(&changes) {
+                if !reached.iter().any(|w| Arc::ptr_eq(w, &watch)) {
+                    reached.push(watch);
+                }
+            }
+            pending.clear();
+        };
+        for change in changes {
+            match change {
+                HostChange::Added { path, directory } => {
+                    pending.push((path.clone(), FILE_ACTION_ADDED, names(*directory)));
+                }
+                HostChange::Removed { path, directory } => {
+                    pending.push((path.clone(), FILE_ACTION_REMOVED, names(*directory)));
+                }
+                HostChange::Modified { path } => {
+                    pending.push((path.clone(), FILE_ACTION_MODIFIED, CONTENT_CHANGED));
+                }
+                HostChange::Renamed {
+                    from,
+                    to,
+                    directory,
+                } => {
+                    if from.is_root() || to.is_root() || from == to {
+                        continue;
+                    }
+                    let parent = |path: &SmbPath| path.parent().unwrap_or_default();
+                    let (old, new) = if same_path(&parent(from), &parent(to), self.case_sensitive) {
+                        (FILE_ACTION_RENAMED_OLD_NAME, FILE_ACTION_RENAMED_NEW_NAME)
+                    } else {
+                        (FILE_ACTION_REMOVED, FILE_ACTION_ADDED)
+                    };
+                    pending.push((from.clone(), old, names(*directory)));
+                    pending.push((to.clone(), new, names(*directory)));
+                    flush(&mut pending);
+                    self.rename(from, to);
+                }
+            }
+        }
+        flush(&mut pending);
+        reached
+    }
+
+    /// Drops what every watch buffered, as when changes were lost: each
+    /// answers its next request with STATUS_NOTIFY_ENUM_DIR. Returns the
+    /// watches.
+    pub(crate) fn lose_all(&self) -> Vec<Arc<Watch>> {
+        let watches: Vec<Arc<Watch>> = lock(&self.dirs)
+            .values()
+            .flat_map(|watched| watched.watches.iter().cloned())
+            .collect();
+        for watch in &watches {
+            watch.lose();
+        }
+        watches
+    }
+
     /// Notes `changes`, which the server is about to make, so the backend's
     /// reports of them are left out whenever they arrive; with
     /// `renamed_dir`, also the rename of that watched directory itself.
@@ -860,9 +997,13 @@ impl WatchTable {
 
     /// Pushes `changes` into the watches they reach, noting each in the echo
     /// of its directory first unless `noted` says it is, by its index.
-    fn deliver(&self, changes: &[Change<'_>], noted: impl Fn(usize, &Arc<Host>) -> bool) {
+    fn deliver(
+        &self,
+        changes: &[Change<'_>],
+        noted: impl Fn(usize, &Arc<Host>) -> bool,
+    ) -> Vec<Arc<Watch>> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return;
+            return Vec::new();
         }
         let deep = self.tree_count.load(Ordering::Acquire) > 0;
         let dirs = lock(&self.dirs);
@@ -927,11 +1068,14 @@ impl WatchTable {
         for host in hosts {
             host.pass_on(None);
         }
+        let mut reached = Vec::with_capacity(batches.len());
         for (watch, entries) in batches {
             #[cfg(test)]
             self.pushes.fetch_add(1, Ordering::AcqRel);
             watch.push(&entries);
+            reached.push(watch);
         }
+        reached
     }
 
     /// Ends every watch of the directory `dir`, on any connection, with
@@ -2041,5 +2185,232 @@ mod tests {
         added(&table, "a");
         changed.changed().await.unwrap();
         assert_eq!(names(&watch).unwrap(), ["a"]);
+    }
+
+    /// (action, name) of what a request on `watch` gets now, or `None`
+    /// when it would wait.
+    fn entries(watch: &Arc<Watch>) -> Option<Vec<(u32, String)>> {
+        let ticket = watch.enqueue(MAX_NOTIFY_BUFFER, true);
+        match watch.take(&ticket)? {
+            Answer::Changes(buf) => Some(decode(&buf)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_changes_reach_the_watches_of_their_directory_and_tree_watches_above() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let root_tree = watch_on(&table, "", NAMES, true, 4096, &budget);
+        let root = watch_on(&table, "", NAMES, false, 4096, &budget);
+        let a = watch_on(&table, "a", NAMES, false, 4096, &budget);
+        table.report_host(&[
+            HostChange::Added {
+                path: p("a\\b\\new"),
+                directory: Some(false),
+            },
+            HostChange::Removed {
+                path: p("a\\gone"),
+                directory: None,
+            },
+            HostChange::Added {
+                path: p(""),
+                directory: Some(true),
+            },
+        ]);
+        assert_eq!(
+            entries(&root_tree).unwrap(),
+            [
+                (FILE_ACTION_ADDED, "a\\b\\new".to_owned()),
+                (FILE_ACTION_REMOVED, "a\\gone".to_owned())
+            ]
+        );
+        assert_eq!(names(&root), None);
+        assert_eq!(
+            entries(&a).unwrap(),
+            [(FILE_ACTION_REMOVED, "gone".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_host_change_reaches_the_watches_its_kind_and_filter_match() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let files = watch_on(
+            &table,
+            "",
+            FILE_NOTIFY_CHANGE_FILE_NAME,
+            true,
+            4096,
+            &budget,
+        );
+        let dirs = watch_on(&table, "", FILE_NOTIFY_CHANGE_DIR_NAME, true, 4096, &budget);
+        let writes = watch_on(
+            &table,
+            "",
+            FILE_NOTIFY_CHANGE_LAST_WRITE,
+            true,
+            4096,
+            &budget,
+        );
+        table.report_host(&[
+            HostChange::Added {
+                path: p("d"),
+                directory: Some(true),
+            },
+            HostChange::Added {
+                path: p("f"),
+                directory: Some(false),
+            },
+            HostChange::Removed {
+                path: p("x"),
+                directory: None,
+            },
+            HostChange::Modified { path: p("d\\f") },
+        ]);
+        assert_eq!(names(&files).unwrap(), ["f", "x"]);
+        assert_eq!(names(&dirs).unwrap(), ["d", "x"]);
+        assert_eq!(
+            entries(&writes).unwrap(),
+            [(FILE_ACTION_MODIFIED, "d\\f".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_host_rename_is_old_and_new_name_in_one_directory_and_moves_watches_along() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let root = watch_on(&table, "", NAMES, true, 4096, &budget);
+        let inner = watch_on(&table, "a\\b", NAMES, false, 4096, &budget);
+        table.report_host(&[
+            HostChange::Renamed {
+                from: p("a\\x"),
+                to: p("a\\y"),
+                directory: Some(false),
+            },
+            HostChange::Renamed {
+                from: p("a\\y"),
+                to: p("c\\y"),
+                directory: Some(false),
+            },
+            HostChange::Renamed {
+                from: p("a\\b"),
+                to: p("a\\renamed"),
+                directory: Some(true),
+            },
+            HostChange::Added {
+                path: p("a\\renamed\\inside"),
+                directory: Some(false),
+            },
+            HostChange::Renamed {
+                from: p("same"),
+                to: p("same"),
+                directory: None,
+            },
+        ]);
+        assert_eq!(
+            entries(&root).unwrap(),
+            [
+                (FILE_ACTION_RENAMED_OLD_NAME, "a\\x".to_owned()),
+                (FILE_ACTION_RENAMED_NEW_NAME, "a\\y".to_owned()),
+                (FILE_ACTION_REMOVED, "a\\y".to_owned()),
+                (FILE_ACTION_ADDED, "c\\y".to_owned()),
+                (FILE_ACTION_RENAMED_OLD_NAME, "a\\b".to_owned()),
+                (FILE_ACTION_RENAMED_NEW_NAME, "a\\renamed".to_owned()),
+                (FILE_ACTION_ADDED, "a\\renamed\\inside".to_owned()),
+            ]
+        );
+        assert_eq!(
+            entries(&inner).unwrap(),
+            [(FILE_ACTION_ADDED, "inside".to_owned())]
+        );
+    }
+
+    #[test]
+    fn lost_host_changes_and_too_many_of_them_answer_enum_dir() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let small = watch_on(&table, "", NAMES, true, 64, &budget);
+        let big = watch_on(&table, "d", NAMES, false, 4096, &budget);
+        let many: Vec<HostChange> = (0..10)
+            .map(|i| HostChange::Added {
+                path: p(&format!("file{i}")),
+                directory: Some(false),
+            })
+            .collect();
+        table.report_host(&many);
+        let ticket = small.enqueue(64, true);
+        assert_eq!(small.take(&ticket), Some(Answer::EnumDir));
+
+        table.report_host(&[HostChange::Added {
+            path: p("d\\one"),
+            directory: None,
+        }]);
+        table.lose_all();
+        let ticket = big.enqueue(4096, false);
+        assert_eq!(big.take(&ticket), Some(Answer::EnumDir));
+        let ticket = small.enqueue(64, true);
+        assert_eq!(small.take(&ticket), Some(Answer::EnumDir));
+        table.report_host(&[HostChange::Added {
+            path: p("d\\two"),
+            directory: None,
+        }]);
+        assert_eq!(names(&big).unwrap(), ["two"]);
+    }
+
+    #[tokio::test]
+    async fn a_host_report_settles_once_the_waiting_request_takes_its_answer() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let waited = watch_on(&table, "", NAMES, true, 4096, &budget);
+        let idle = watch_on(&table, "d", NAMES, false, 4096, &budget);
+        let ticket = waited.enqueue(4096, true);
+        let reached = table.report_host(&[
+            HostChange::Added {
+                path: p("a"),
+                directory: None,
+            },
+            HostChange::Added {
+                path: p("d\\x"),
+                directory: None,
+            },
+        ]);
+        assert_eq!(reached.len(), 2);
+        tokio::time::timeout(Duration::from_millis(100), idle.settle())
+            .await
+            .expect("a watch nobody waits on is settled");
+        let settling = tokio::spawn({
+            let waited = Arc::clone(&waited);
+            async move { waited.settle().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!settling.is_finished());
+        assert!(matches!(waited.take(&ticket), Some(Answer::Changes(_))));
+        tokio::time::timeout(Duration::from_secs(1), settling)
+            .await
+            .expect("settled once taken")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_host_report_settles_when_the_waiting_request_leaves() {
+        let budget = Arc::default();
+        let table = WatchTable::new(false);
+        let watch = watch_on(&table, "", NAMES, true, 4096, &budget);
+        let ticket = watch.enqueue(4096, true);
+        table.lose_all();
+        let settling = tokio::spawn({
+            let watch = Arc::clone(&watch);
+            async move { watch.settle().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!settling.is_finished());
+        drop(ticket);
+        tokio::time::timeout(Duration::from_secs(1), settling)
+            .await
+            .expect("settled once the request left")
+            .unwrap();
+        let ticket = watch.enqueue(4096, true);
+        assert_eq!(watch.take(&ticket), Some(Answer::EnumDir));
     }
 }
