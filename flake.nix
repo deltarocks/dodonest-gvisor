@@ -50,6 +50,12 @@
               sbx-win-vm = pkgs.callPackage ./vm/windows/package.nix { inherit sbx-run; };
               sbx-guestfs-windows = pkgs.pkgsCross.mingwW64.callPackage ./sbx-guestfs/package.nix { };
             };
+          checks = lib.optionalAttrs (system == "x86_64-linux") {
+            sbx-win-vm-copy = pkgs.runCommand "sbx-win-vm-copy" { nativeBuildInputs = [ pkgs.util-linux ]; } ''
+              ${pkgs.bash}/bin/bash ${./vm/windows/tests/copy.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
+              touch $out
+            '';
+          };
           shelly.shells.default = {
             inputsFrom = [ config.packages.default ];
           };

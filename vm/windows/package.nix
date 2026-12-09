@@ -12,6 +12,8 @@
   openssh,
   coreutils,
   gawk,
+  gnugrep,
+  util-linux,
   OVMF,
   virtio-win,
   uid_wrapper,
@@ -55,6 +57,8 @@ stdenvNoCC.mkDerivation {
           openssh
           coreutils
           gawk
+          gnugrep
+          util-linux
           sbx-run
         ]
       } \

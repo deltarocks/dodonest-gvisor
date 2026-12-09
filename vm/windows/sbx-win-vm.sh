@@ -15,7 +15,15 @@ usage: sbx-win-vm DIR COMMAND [ARGS]
   run [--share DIR] [--smb] [--virtiofs] [--serial SOCKET]
                                boot the installed system (foreground);
                                --serial adds the virtio-serial port
-                               org.remowt.agent on a listening unix socket
+                               org.remowt.agent on a listening unix socket;
+                               no share server runs unless --share and --smb
+  copy DEST --ssh-port PORT --smb-port PORT [--lock FILE]
+                               copy the stopped VM into the new directory DEST
+                               (disks by reflink where the file system can,
+                               UEFI variables, TPM state) with its own SSH
+                               and SMB ports; refuses while a process uses DIR;
+                               run, install and copy hold DIR/vm.lock
+  users                        list the processes that use DIR
   wait-ready [SECONDS]         wait until SSH answers and first boot is done
   ssh [COMMAND...]             run a command in the guest (PowerShell)
   scp-to GUEST_DIR FILE...     copy files into the guest
@@ -46,9 +54,76 @@ qmp() {
 		socat -t 3 - "UNIX-CONNECT:$dir/run/qmp.sock" | tail -n +2
 }
 
+lock_vm() {
+	exec 9>>"$dir/vm.lock"
+	flock -n 9 || { echo "$dir is in use or being copied ($dir/vm.lock is held)" >&2; exit 1; }
+}
+
 holder() {
 	exec sbx-run run --die-with-parent -- \
 		sbx-run unshare --map-root-user --pid --mount-proc -- "$0" "$dir" "$@"
+}
+
+users_of() {
+	local f pid
+	for f in $(grep -lsF -f <(printf '%s\n' "$dir/c.qcow2" "$dir/d.qcow2" "$dir/ovmf-vars.fd" "dir=$dir/tpm" \
+		"$dir/run/swtpm.sock" "$dir/run/passt.sock" "$dir/run/qmp.sock") /proc/[0-9]*/cmdline); do
+		pid=${f#/proc/}
+		pid=${pid%/cmdline}
+		printf '%s %s\n' "$pid" "$(tr '\0' ' ' <"$f" 2>/dev/null | cut -c1-160)"
+	done
+}
+
+copy_vm() {
+	[ $# -ge 1 ] || usage
+	local dest ssh_port='' smb_port='' users item
+	lock=''
+	dest=$(realpath -m "$1")
+	shift
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--ssh-port) ssh_port=$2; shift 2 ;;
+		--smb-port) smb_port=$2; shift 2 ;;
+		--lock) lock=$(realpath -m "$2"); shift 2 ;;
+		*) usage ;;
+		esac
+	done
+	[ -f "$dir/c.qcow2" ] || { echo "$dir holds no VM" >&2; exit 1; }
+	[[ $ssh_port =~ ^[0-9]+$ ]] || { echo "copy needs --ssh-port PORT" >&2; exit 1; }
+	[[ $smb_port =~ ^[0-9]+$ ]] || { echo "copy needs --smb-port PORT" >&2; exit 1; }
+	[ "$ssh_port" != "$(port)" ] || { echo "the copy needs an SSH port of its own, not $(port)" >&2; exit 1; }
+	[ "$smb_port" != "$(cat "$dir/config/smb-port" 2>/dev/null)" ] || { echo "the copy needs an SMB port of its own, not $smb_port" >&2; exit 1; }
+	[ "$smb_port" != "$ssh_port" ] || { echo "the SSH and SMB ports must differ" >&2; exit 1; }
+	case $dest/ in "$dir"/*) echo "the copy cannot go into $dir" >&2; exit 1 ;; esac
+	[ ! -e "$dest" ] || { echo "$dest exists" >&2; exit 1; }
+	for item in "$ssh_port" "$smb_port"; do
+		if (exec 3<>"/dev/tcp/127.0.0.1/$item") 2>/dev/null; then
+			echo "port $item is in use" >&2
+			exit 1
+		fi
+	done
+	if [ -n "$lock" ]; then
+		( set -C; echo "copying $dir to $dest" >"$lock" ) 2>/dev/null || { echo "$dir is locked by $lock" >&2; exit 1; }
+		trap 'rm -f "$lock"' EXIT
+	fi
+	lock_vm
+	users=$(users_of)
+	if [ -n "$users" ]; then
+		printf '%s is in use:\n%s\n' "$dir" "$users" >&2
+		exit 1
+	fi
+	mkdir -p "$dest/run" "$dest/shots"
+	for item in config ssh tpm media; do
+		[ ! -e "$dir/$item" ] || cp -a --reflink=auto "$dir/$item" "$dest/"
+	done
+	for item in c.qcow2 d.qcow2 ovmf-vars.fd drivers.iso unattend.iso; do
+		[ ! -e "$dir/$item" ] || cp --reflink=auto --sparse=always --preserve=mode,timestamps "$dir/$item" "$dest/"
+	done
+	mkdir -p "$dest"/smb/{run,lock,state,cache,log}
+	[ ! -e "$dir/smb/private" ] || cp -a "$dir/smb/private" "$dest/smb/"
+	echo "$ssh_port" >"$dest/config/ssh-port"
+	echo "$smb_port" >"$dest/config/smb-port"
+	echo "copied $dir to $dest"
 }
 
 smb_conf() {
@@ -234,8 +309,10 @@ vm() {
 
 case $cmd in
 create) create "$@" ;;
-install) holder _vm install "$@" ;;
-run) holder _vm run "$@" ;;
+install) lock_vm; holder _vm install "$@" ;;
+run) lock_vm; holder _vm run "$@" ;;
+copy) copy_vm "$@" ;;
+users) users_of ;;
 _vm) vm "$@" ;;
 wait-ready)
 	limit=${1:-3600}
