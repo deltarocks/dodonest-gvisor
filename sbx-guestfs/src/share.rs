@@ -23,14 +23,62 @@ impl ShareSpec {
 	}
 }
 
+#[cfg(windows)]
+pub const TRANSIENT_ERRORS: [i32; 4] = [
+	windows_sys::Win32::Foundation::ERROR_NETNAME_DELETED as i32,
+	windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32,
+	windows_sys::Win32::Foundation::WAIT_TIMEOUT as i32,
+	windows_sys::Win32::Foundation::ERROR_TIMEOUT as i32,
+];
+
+#[cfg(target_os = "linux")]
+pub const TRANSIENT_ERRORS: [i32; 6] = [
+	rustix::io::Errno::AGAIN.raw_os_error(),
+	rustix::io::Errno::INTR.raw_os_error(),
+	rustix::io::Errno::TIMEDOUT.raw_os_error(),
+	rustix::io::Errno::HOSTDOWN.raw_os_error(),
+	rustix::io::Errno::CONNABORTED.raw_os_error(),
+	rustix::io::Errno::CONNRESET.raw_os_error(),
+];
+
+pub fn os_code(error: &anyhow::Error) -> Option<i32> {
+	error.chain().find_map(|e| e.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error)
+}
+
+pub fn failure(what: &str, error: &anyhow::Error) -> serde_json::Value {
+	serde_json::json!({ "failed": what, "code": os_code(error), "message": format!("{error:#}") })
+}
+
+fn os_failure(code: i32, context: String) -> anyhow::Error {
+	anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context(context)
+}
+
+pub fn share_lost(error: &std::io::Error) -> bool {
+	use std::io::ErrorKind;
+	match error.raw_os_error() {
+		Some(code) => !TRANSIENT_ERRORS.contains(&code),
+		None => !matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock),
+	}
+}
+
 #[cfg(target_os = "linux")]
 fn run(command: &mut Command, what: &str) -> Result<String> {
 	let output = command.output().with_context(|| format!("starting {what}"))?;
 	let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
 	if !output.status.success() {
-		bail!("{what} failed ({}): {}", output.status, text.trim());
+		let context = format!("{what} failed ({}): {}", output.status, text.trim());
+		return Err(match mount_errno(&text) {
+			Some(code) => os_failure(code, context),
+			None => anyhow::anyhow!(context),
+		});
 	}
 	Ok(text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn mount_errno(text: &str) -> Option<i32> {
+	let (_, rest) = text.split_once("mount error(")?;
+	rest.split_once(')')?.0.parse().ok()
 }
 
 #[cfg(any(windows, test))]
@@ -53,11 +101,6 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(windows)]
 fn local_name(spec: &ShareSpec) -> Option<String> {
 	spec.mount.as_deref().map(|letter| letter.trim_end_matches('\\').to_owned())
-}
-
-#[cfg(windows)]
-fn win_error(status: u32) -> String {
-	format!("{status} ({})", std::io::Error::from_raw_os_error(status as i32))
 }
 
 #[cfg(windows)]
@@ -97,7 +140,7 @@ pub fn map(spec: &ShareSpec) -> Result<PathBuf> {
 		unsafe { WNetAddConnection4W(null_mut(), &resource, auth.cast(), length, 0, option.as_ptr(), option.len() as u32) };
 	unsafe { SspiLocalFree(auth.cast()) };
 	if status != 0 {
-		bail!("WNetAddConnection4W {unc} failed: {}", win_error(status));
+		return Err(os_failure(status as i32, format!("WNetAddConnection4W {unc} failed")));
 	}
 	Ok(match local {
 		Some(letter) => PathBuf::from(format!(r"{letter}\")),
@@ -112,7 +155,7 @@ pub fn unmap(spec: &ShareSpec) -> Result<()> {
 	let target_w = wide(&target);
 	let status = unsafe { WNetCancelConnection2W(target_w.as_ptr(), 0, 1) };
 	if status != 0 {
-		bail!("WNetCancelConnection2W {target} failed: {}", win_error(status));
+		return Err(os_failure(status as i32, format!("WNetCancelConnection2W {target} failed")));
 	}
 	Ok(())
 }
@@ -146,7 +189,7 @@ pub fn map(spec: &ShareSpec) -> Result<PathBuf> {
 	let Some(mount) = &spec.mount else {
 		bail!("a Linux guest needs a mount point for the share");
 	};
-	std::fs::create_dir_all(mount)?;
+	std::fs::create_dir_all(mount).with_context(|| format!("creating the mount point {mount}"))?;
 	run(cifs_mount(spec, mount).stdin(secret_stdin(&spec.secret)?), "mount -t cifs")?;
 	Ok(PathBuf::from(mount))
 }
@@ -156,13 +199,41 @@ pub fn unmap(spec: &ShareSpec) -> Result<()> {
 	let Some(mount) = &spec.mount else {
 		bail!("a Linux guest needs a mount point for the share");
 	};
-	rustix::mount::unmount(mount.as_str(), rustix::mount::UnmountFlags::empty())?;
+	rustix::mount::unmount(mount.as_str(), rustix::mount::UnmountFlags::empty())
+		.map_err(std::io::Error::from)
+		.with_context(|| format!("unmounting {mount}"))?;
 	Ok(())
 }
 
 #[cfg(test)]
 mod option_tests {
 	use super::*;
+
+	#[test]
+	fn a_failure_carries_the_os_code_through_its_context() {
+		let error = os_failure(1219, "WNetAddConnection4W \\\\s\\ws failed".to_owned()).context("mapping");
+		assert_eq!(os_code(&error), Some(1219));
+		let value = failure("map", &error);
+		assert_eq!(value["failed"], "map");
+		assert_eq!(value["code"], 1219);
+		assert!(value["message"].as_str().unwrap().starts_with("mapping: WNetAddConnection4W"));
+		assert!(value["message"].as_str().unwrap().contains("(os error 1219)"));
+	}
+
+	#[test]
+	fn a_failure_without_an_os_error_has_a_null_code() {
+		let error = anyhow::anyhow!("reading SBX_GUESTFS_SECRET");
+		assert_eq!(
+			serde_json::to_string(&failure("map", &error)).unwrap(),
+			r#"{"code":null,"failed":"map","message":"reading SBX_GUESTFS_SECRET"}"#
+		);
+	}
+
+	#[test]
+	fn the_errno_comes_from_mount_cifs_output() {
+		assert_eq!(mount_errno("mount error(13): Permission denied\nRefer to the mount.cifs(8) manual page"), Some(13));
+		assert_eq!(mount_errno("mount: /ws: bad option; for several filesystems"), None);
+	}
 
 	#[test]
 	fn the_transport_option_matches_the_sdk_layout() {
@@ -177,6 +248,28 @@ mod option_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_linux_map_failure_reports_its_errno() {
+		let mut spec = spec();
+		spec.mount = Some("/dev/null/ws".to_owned());
+		let error = map(&spec).unwrap_err();
+		assert_eq!(os_code(&error), Some(rustix::io::Errno::NOTDIR.raw_os_error()));
+		assert!(format!("{error:#}").starts_with("creating the mount point /dev/null/ws: "));
+	}
+
+	#[test]
+	fn errors_that_mean_the_share_is_lost() {
+		use rustix::io::Errno;
+		let lost = |e: Errno| share_lost(&std::io::Error::from_raw_os_error(e.raw_os_error()));
+		for e in [Errno::NOENT, Errno::NOTDIR, Errno::STALE, Errno::ACCESS, Errno::PERM, Errno::IO, Errno::CONNREFUSED, Errno::NOTCONN, Errno::KEYEXPIRED] {
+			assert!(lost(e), "{e:?}");
+		}
+		for e in [Errno::AGAIN, Errno::INTR, Errno::TIMEDOUT, Errno::HOSTDOWN, Errno::CONNABORTED, Errno::CONNRESET] {
+			assert!(!lost(e), "{e:?}");
+		}
+		assert!(!share_lost(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+	}
 
 	fn spec() -> ShareSpec {
 		ShareSpec {

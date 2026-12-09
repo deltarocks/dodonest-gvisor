@@ -29,6 +29,8 @@ enum Command {
 		apply: bool,
 		#[arg(long, default_value_t = 1000)]
 		poll_ms: u64,
+		#[arg(long, default_value_t = layout::SHARE_CHECK.as_millis() as u64)]
+		share_check_ms: u64,
 		#[arg(long)]
 		seconds: Option<u64>,
 	},
@@ -92,17 +94,26 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
 	Ok(())
 }
 
+fn failed(what: &str, error: anyhow::Error) -> Result<()> {
+	print(&share::failure(what, &error))?;
+	Err(error)
+}
+
 fn main() -> Result<()> {
 	match Cli::parse().command {
 		Command::Map(args) => {
-			let secret = std::env::var("SBX_GUESTFS_SECRET").context("reading SBX_GUESTFS_SECRET")?;
-			let root = share::map(&args.spec(secret))?;
-			print(&serde_json::json!({ "mapped": root }))?;
+			let mapped = std::env::var("SBX_GUESTFS_SECRET")
+				.context("reading SBX_GUESTFS_SECRET")
+				.and_then(|secret| share::map(&args.spec(secret)));
+			match mapped {
+				Ok(root) => print(&serde_json::json!({ "mapped": root }))?,
+				Err(e) => return failed("map", e),
+			}
 		}
-		Command::Unmap(args) => {
-			share::unmap(&args.spec(String::new()))?;
-			print(&serde_json::json!({ "unmapped": true }))?;
-		}
+		Command::Unmap(args) => match share::unmap(&args.spec(String::new())) {
+			Ok(()) => print(&serde_json::json!({ "unmapped": true }))?,
+			Err(e) => return failed("unmap", e),
+		},
 		Command::Apply(args) => {
 			let api = layout::apply(&args.into())?;
 			print(&Event::Applied { api })?;
@@ -111,14 +122,15 @@ fn main() -> Result<()> {
 			let removed = layout::remove(&args.into())?;
 			print(&serde_json::json!({ "removed": removed }))?;
 		}
-		Command::Watch { layout: args, apply, poll_ms, seconds } => {
+		Command::Watch { layout: args, apply, poll_ms, share_check_ms, seconds } => {
 			let layout: Layout = args.into();
 			if apply {
 				let api = layout::apply(&layout)?;
 				print(&Event::Applied { api })?;
 			}
 			let (tx, rx) = mpsc::channel();
-			let _watch = layout::watch(layout, tx, Duration::from_millis(poll_ms))?;
+			let _watch =
+				layout::watch(layout, tx, Duration::from_millis(poll_ms), Duration::from_millis(share_check_ms))?;
 			let deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
 			loop {
 				let timeout = match deadline {
