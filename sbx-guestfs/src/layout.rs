@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -146,13 +146,36 @@ pub fn remove(layout: &Layout) -> Result<bool> {
 pub struct LayoutWatch {
 	stop: Arc<AtomicBool>,
 	thread: Option<JoinHandle<()>>,
+	mapped: Mapped,
+}
+
+#[derive(Clone)]
+pub struct Mapped {
+	generation: Arc<AtomicU64>,
 	share_check: Thread,
+}
+
+impl Mapped {
+	pub fn notify(&self) {
+		self.generation.fetch_add(1, Ordering::SeqCst);
+		self.share_check.unpark();
+	}
+}
+
+pub fn announces_map(line: &str) -> bool {
+	serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| value.get("mapped").is_some())
+}
+
+impl LayoutWatch {
+	pub fn mapped(&self) -> Mapped {
+		self.mapped.clone()
+	}
 }
 
 impl Drop for LayoutWatch {
 	fn drop(&mut self) {
 		self.stop.store(true, Ordering::Relaxed);
-		self.share_check.unpark();
+		self.mapped.share_check.unpark();
 		if let Some(thread) = self.thread.take() {
 			let _ = thread.join();
 		}
@@ -178,20 +201,26 @@ fn check_share(
 	credential_wait: Duration,
 	events: Sender<Event>,
 	stop: Arc<AtomicBool>,
+	generation: Arc<AtomicU64>,
 ) -> Result<Thread> {
 	let thread = std::thread::Builder::new().name("share-check".to_owned()).spawn(move || {
 		let mut wait = every;
+		let mut seen = generation.load(Ordering::SeqCst);
 		loop {
 			let due = Instant::now() + wait;
 			while let Some(left) = due.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
 				if stop.load(Ordering::Relaxed) {
 					return;
 				}
+				if generation.load(Ordering::SeqCst) != seen {
+					break;
+				}
 				std::thread::park_timeout(left);
 			}
 			if stop.load(Ordering::Relaxed) {
 				return;
 			}
+			seen = generation.load(Ordering::SeqCst);
 			let started_ms = unix_ms();
 			let Err(e) = probe(&backing) else {
 				wait = every;
@@ -242,11 +271,21 @@ fn watch_with(
 	}
 	let stop = Arc::new(AtomicBool::new(false));
 	let Timing { poll, share_check, credential_wait } = timing;
-	let share_check = check_share(layout.backing.clone(), probe, share_check, credential_wait, events.clone(), stop.clone())?;
+	let generation = Arc::new(AtomicU64::new(0));
+	let share_check = check_share(
+		layout.backing.clone(),
+		probe,
+		share_check,
+		credential_wait,
+		events.clone(),
+		stop.clone(),
+		generation.clone(),
+	)?;
+	let mapped = Mapped { generation: generation.clone(), share_check };
 	let stopped = stop.clone();
 	let thread = std::thread::spawn(move || {
 		let mut applied = !apply_first;
-		let mut held_until: Option<Instant> = None;
+		let mut held: Option<(Instant, u64)> = None;
 		let mut first = true;
 		while !stopped.load(Ordering::Relaxed) {
 			if !first {
@@ -258,15 +297,16 @@ fn watch_with(
 			if applied && missing.is_empty() {
 				continue;
 			}
-			if held_until.is_some_and(|until| Instant::now() < until) {
+			if held.is_some_and(|(until, seen)| Instant::now() < until && generation.load(Ordering::SeqCst) == seen) {
 				continue;
 			}
 			for dir in &owned {
 				let _ = watcher.unwatch(dir);
 			}
+			let seen = generation.load(Ordering::SeqCst);
 			match applier(&layout) {
 				Ok(done) => {
-					held_until = None;
+					held = None;
 					if applied {
 						for dir in missing {
 							let _ = events.send(Event::Remade { dir });
@@ -281,14 +321,14 @@ fn watch_with(
 					let what = if applied { "re-making the layout" } else { "applying the layout" };
 					let code = crate::share::os_code(&e);
 					if code.is_some_and(|c| crate::share::CREDENTIAL_ERRORS.contains(&c)) {
-						held_until = Some(Instant::now() + credential_wait);
+						held = Some((Instant::now() + credential_wait, seen));
 					}
 					let _ = events.send(Event::ApplyFailed { code, message: format!("{what}: {e:#}") });
 				}
 			}
 		}
 	});
-	Ok(LayoutWatch { stop, thread: Some(thread), share_check })
+	Ok(LayoutWatch { stop, thread: Some(thread), mapped })
 }
 
 #[cfg(windows)]
@@ -377,7 +417,7 @@ mod tests {
 		};
 		let (tx, rx) = mpsc::channel();
 		let stop = Arc::new(AtomicBool::new(false));
-		let thread = check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone()).unwrap();
+		let thread = check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone(), Arc::new(AtomicU64::new(0))).unwrap();
 		assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 		release_tx.send(()).unwrap();
@@ -403,7 +443,7 @@ mod tests {
 		let (tx, rx) = mpsc::channel();
 		let stop = Arc::new(AtomicBool::new(false));
 		let thread =
-			check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(300), tx, stop.clone())
+			check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(300), tx, stop.clone(), Arc::new(AtomicU64::new(0)))
 				.unwrap();
 		assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::ShareLost { code: Some(13), .. })));
 		std::thread::sleep(Duration::from_millis(150));
@@ -413,6 +453,89 @@ mod tests {
 		assert!(calls.load(Ordering::SeqCst) > 10);
 		stop.store(true, Ordering::SeqCst);
 		thread.unpark();
+	}
+
+	fn credential_then_answers(blocked: Option<mpsc::Receiver<()>>) -> (Arc<AtomicUsize>, impl Fn(&Path) -> std::io::Result<()> + Send + 'static) {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let counted = calls.clone();
+		let blocked = std::sync::Mutex::new(blocked);
+		let probe = move |_: &Path| {
+			if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+				return Ok(());
+			}
+			if let Some(release) = blocked.lock().unwrap().as_ref() {
+				let _ = release.recv_timeout(Duration::from_secs(5));
+			}
+			Err(std::io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error()))
+		};
+		(calls, probe)
+	}
+
+	#[test]
+	fn a_map_notice_ends_the_credential_back_off() {
+		let (calls, probe) = credential_then_answers(None);
+		let (tx, rx) = mpsc::channel();
+		let stop = Arc::new(AtomicBool::new(false));
+		let generation = Arc::new(AtomicU64::new(0));
+		let thread = check_share(
+			PathBuf::from("/backing"),
+			probe,
+			Duration::from_millis(5),
+			Duration::from_secs(60),
+			tx,
+			stop.clone(),
+			generation.clone(),
+		)
+		.unwrap();
+		let mapped = Mapped { generation, share_check: thread.clone() };
+		assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::ShareLost { code: Some(13), .. })));
+		std::thread::sleep(Duration::from_millis(200));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		mapped.notify();
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(calls.load(Ordering::SeqCst) > 10, "{} checks", calls.load(Ordering::SeqCst));
+		assert!(rx.try_recv().is_err());
+		stop.store(true, Ordering::SeqCst);
+		thread.unpark();
+	}
+
+	#[test]
+	fn a_map_notice_during_a_blocked_check_is_kept() {
+		let (release, blocked) = mpsc::channel();
+		let (calls, probe) = credential_then_answers(Some(blocked));
+		let (tx, rx) = mpsc::channel();
+		let stop = Arc::new(AtomicBool::new(false));
+		let generation = Arc::new(AtomicU64::new(0));
+		let thread = check_share(
+			PathBuf::from("/backing"),
+			probe,
+			Duration::from_millis(5),
+			Duration::from_secs(60),
+			tx,
+			stop.clone(),
+			generation.clone(),
+		)
+		.unwrap();
+		let mapped = Mapped { generation, share_check: thread.clone() };
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		mapped.notify();
+		release.send(()).unwrap();
+		assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::ShareLost { code: Some(13), .. })));
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(calls.load(Ordering::SeqCst) > 10, "{} checks", calls.load(Ordering::SeqCst));
+		stop.store(true, Ordering::SeqCst);
+		thread.unpark();
+	}
+
+	#[test]
+	fn map_lines_are_told_apart() {
+		assert!(announces_map(r#"{"mapped":"\\\\192.168.49.1\\remowt"}"#));
+		assert!(announces_map(r#"{"mapped":"/ws"}"#));
+		assert!(!announces_map(r#"{"unmapped":true}"#));
+		assert!(!announces_map(r#"{"code":1326,"failed":"map","message":"m"}"#));
+		assert!(!announces_map("mapped"));
+		assert!(!announces_map(""));
 	}
 
 	#[test]
@@ -435,7 +558,7 @@ mod tests {
 		let stop = Arc::new(AtomicBool::new(false));
 		let before = unix_ms();
 		let thread =
-			check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone()).unwrap();
+			check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone(), Arc::new(AtomicU64::new(0))).unwrap();
 		let Ok(Event::ShareLost { started_ms, .. }) = rx.recv_timeout(Duration::from_secs(2)) else { panic!("no share-lost") };
 		let received = unix_ms();
 		assert!(started_ms >= before, "{started_ms} < {before}");
@@ -449,7 +572,7 @@ mod tests {
 		let probe = |_: &Path| Err(std::io::Error::from_raw_os_error(rustix::io::Errno::TIMEDOUT.raw_os_error()));
 		let (tx, rx) = mpsc::channel();
 		let stop = Arc::new(AtomicBool::new(false));
-		let thread = check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone()).unwrap();
+		let thread = check_share(PathBuf::from("/backing"), probe, Duration::from_millis(5), Duration::from_millis(5), tx, stop.clone(), Arc::new(AtomicU64::new(0))).unwrap();
 		assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
 		stop.store(true, Ordering::SeqCst);
 		thread.unpark();
@@ -515,6 +638,31 @@ mod tests {
 		assert_eq!(attempts.load(Ordering::SeqCst), 1);
 		assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Event::Applied { .. })));
 		assert!(failed.elapsed() >= Duration::from_millis(350));
+		assert_eq!(attempts.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn a_map_notice_lifts_the_apply_hold() {
+		let scratch = Scratch::new("lifted");
+		let root = scratch.0.join("root");
+		let layout = Layout { root: root.clone(), backing: scratch.0.join("backing"), owned: vec!["target".to_owned()], local: None };
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let counted = attempts.clone();
+		let made = root.join("target");
+		let applier = move |_: &Layout| {
+			if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+				return Err(crate::share::os_failure(rustix::io::Errno::ACCESS.raw_os_error(), "creating the bind link failed".to_owned()));
+			}
+			std::fs::create_dir_all(&made)?;
+			Ok(Applied { api: "test".to_owned(), kept: false })
+		};
+		let (tx, rx) = mpsc::channel();
+		let watch = watch_with(layout, tx, timing(10, 60_000, 60_000), true, applier, |_: &Path| Ok(())).unwrap();
+		assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::ApplyFailed { code: Some(13), .. })));
+		std::thread::sleep(Duration::from_millis(200));
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+		watch.mapped().notify();
+		assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Applied { .. })));
 		assert_eq!(attempts.load(Ordering::SeqCst), 2);
 	}
 

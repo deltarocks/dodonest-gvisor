@@ -125,8 +125,18 @@ fn main() -> Result<()> {
 		Command::Watch { layout: args, apply, poll_ms, share_check_ms, seconds } => {
 			let layout: Layout = args.into();
 			let (tx, rx) = mpsc::channel();
-			let _watch =
+			let watch =
 				layout::watch(layout, tx, Duration::from_millis(poll_ms), Duration::from_millis(share_check_ms), apply)?;
+			let mapped = watch.mapped();
+			std::thread::spawn(move || {
+				for line in std::io::stdin().lines() {
+					match line {
+						Ok(line) if layout::announces_map(&line) => mapped.notify(),
+						Ok(_) => {}
+						Err(_) => break,
+					}
+				}
+			});
 			let deadline = seconds.map(|s| Instant::now() + Duration::from_secs(s));
 			loop {
 				let timeout = match deadline {

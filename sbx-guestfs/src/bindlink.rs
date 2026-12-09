@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::linked::{Linked, Mapping, matching, parse_mappings, unc_nt};
+use crate::linked::{Linked, Mapping, instance_volume, matching, no_instance_on, parse_mappings, unc_nt};
 
 type CreateBindLink = unsafe extern "system" fn(*const u16, *const u16, u32, u32, *const *const u16) -> i32;
 type RemoveBindLink = unsafe extern "system" fn(*const u16) -> i32;
@@ -17,6 +17,8 @@ type BfGetMappings = unsafe extern "system" fn(u32, *mut c_void, *const u16, *mu
 
 const BINDFLT_FLAG_USE_CURRENT_SILO_MAPPING: u32 = 0x4;
 const BINDFLT_GET_MAPPINGS_FLAG_VOLUME: u32 = 0x1;
+const INSTANCE_NOT_FOUND: u32 = windows_sys::Win32::Foundation::ERROR_FLT_INSTANCE_NOT_FOUND as u32;
+const NO_MORE_ITEMS: u32 = 0x8007_0000 | windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -157,10 +159,51 @@ pub fn nt_path(path: &Path) -> Option<String> {
 	Some(if rest.is_empty() { device } else { format!(r"{device}\{rest}") })
 }
 
-pub fn mappings(volume: &Path) -> Result<Option<Vec<Mapping>>> {
+fn bindflt_volumes() -> Option<Vec<String>> {
+	use windows_sys::Win32::Foundation::HANDLE;
+	use windows_sys::Win32::Storage::InstallableFileSystems::{
+		FilterInstanceFindClose, FilterInstanceFindFirst, FilterInstanceFindNext, InstanceFullInformation,
+	};
+	struct Find(HANDLE);
+	impl Drop for Find {
+		fn drop(&mut self) {
+			unsafe { FilterInstanceFindClose(self.0) };
+		}
+	}
+	let name = wide(OsStr::new("bindflt"));
+	let mut buf = vec![0u8; 4096];
+	let mut returned = 0u32;
+	let mut handle = std::ptr::null_mut();
+	let hr = unsafe {
+		FilterInstanceFindFirst(name.as_ptr(), InstanceFullInformation, buf.as_mut_ptr().cast(), buf.len() as u32, &mut returned, &mut handle)
+	};
+	if hr as u32 == NO_MORE_ITEMS {
+		return Some(Vec::new());
+	}
+	if hr < 0 {
+		return None;
+	}
+	let find = Find(handle);
+	let mut volumes = Vec::new();
+	loop {
+		volumes.push(instance_volume(buf.get(..returned as usize)?)?);
+		let hr = unsafe { FilterInstanceFindNext(find.0, InstanceFullInformation, buf.as_mut_ptr().cast(), buf.len() as u32, &mut returned) };
+		if hr as u32 == NO_MORE_ITEMS {
+			return Some(volumes);
+		}
+		if hr < 0 {
+			return None;
+		}
+	}
+}
+
+pub fn mappings(volume: &Path, device: &str) -> Result<Option<Vec<Mapping>>> {
 	let Some(get) = functions()?.get_mappings else {
 		return Ok(None);
 	};
+	if bindflt_volumes().is_some_and(|volumes| no_instance_on(&volumes, device)) {
+		return Ok(Some(Vec::new()));
+	}
 	let volume_w = wide(volume.as_os_str());
 	let mut buf = vec![0u8; 4096];
 	for _ in 0..4 {
@@ -181,7 +224,7 @@ pub fn mappings(volume: &Path) -> Result<Option<Vec<Mapping>>> {
 				return Ok(Some(parse_mappings(&buf)?));
 			}
 			0x8007_007A | 0x8007_00EA => buf.resize((size as usize).max(buf.len() * 2), 0),
-			0x801F_0015 => return Ok(Some(Vec::new())),
+			INSTANCE_NOT_FOUND => return Ok(Some(Vec::new())),
 			other => bail!("BfGetMappings {} failed: 0x{other:08X}", volume.display()),
 		}
 	}
@@ -219,10 +262,10 @@ pub fn linked(root: &Path, backing: &Path, owned: &[PathBuf]) -> Linked {
 	let Ok(root) = std::path::absolute(root) else {
 		return Linked::Unknown(format!("{} has no absolute form", root.display()));
 	};
-	let (Some(root_nt), Some((volume, _))) = (nt_path(&root), root.parent().and_then(volume_of)) else {
+	let (Some(root_nt), Some((volume, device))) = (nt_path(&root), root.parent().and_then(volume_of)) else {
 		return Linked::Unknown(format!("{} has no device path", root.display()));
 	};
-	let list = match mappings(Path::new(&volume)) {
+	let list = match mappings(Path::new(&volume), &device) {
 		Ok(Some(list)) => list,
 		Ok(None) => return Linked::Unknown("bindfltapi.dll has no BfGetMappings".to_owned()),
 		Err(e) => return Linked::Unknown(format!("{e:#}")),

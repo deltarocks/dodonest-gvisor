@@ -50,6 +50,19 @@ pub fn parse_mappings(buf: &[u8]) -> Result<Vec<Mapping>> {
 	Ok(mappings)
 }
 
+pub fn instance_volume(entry: &[u8]) -> Option<String> {
+	if u32_at(entry, 0).ok()? != 0 {
+		return None;
+	}
+	let field = |at: usize| entry.get(at..at + 2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+	utf16_at(entry, field(14)?, field(12)?).ok()
+}
+
+pub fn no_instance_on(volumes: &[String], device: &str) -> bool {
+	let nt = |name: &str| name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\"));
+	nt(device) && volumes.iter().all(|volume| nt(volume) && !same_nt(volume, device))
+}
+
 pub fn unc_nt(path: &str) -> Option<String> {
 	let rest = path.strip_prefix(r"\\?\UNC\").or_else(|| path.strip_prefix(r"\\").filter(|r| !r.starts_with(r"?\")))?;
 	Some(format!(r"\Device\Mup\{}", rest.trim_end_matches('\\')))
@@ -176,6 +189,41 @@ mod tests {
 		);
 		assert_eq!(parse_mappings(&[12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(), []);
 		assert!(parse_mappings(&REPLY[..100]).is_err());
+	}
+
+	fn instance_entry(volume: &str) -> Vec<u8> {
+		let names = ["bindflt Instance", "409800", volume, "bindflt"];
+		let mut entry = vec![0u8; 20];
+		let mut strings = Vec::new();
+		for (i, name) in names.iter().enumerate() {
+			let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+			entry[4 + i * 4..6 + i * 4].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+			entry[6 + i * 4..8 + i * 4].copy_from_slice(&((20 + strings.len()) as u16).to_le_bytes());
+			strings.extend(bytes);
+		}
+		entry.extend(strings);
+		entry
+	}
+
+	#[test]
+	fn reads_the_volume_of_a_filter_instance() {
+		assert_eq!(instance_volume(&instance_entry(r"\Device\HarddiskVolume6")).as_deref(), Some(r"\Device\HarddiskVolume6"));
+		assert_eq!(instance_volume(&instance_entry(r"\Device\HarddiskVolume6")[..40]), None);
+		assert_eq!(instance_volume(&[0; 10]), None);
+		let mut chained = instance_entry(r"\Device\HarddiskVolume6");
+		chained[0] = 112;
+		assert_eq!(instance_volume(&chained), None);
+	}
+
+	#[test]
+	fn bindflt_without_an_instance_on_the_volume_is_told_apart() {
+		let device = r"\Device\HarddiskVolume6";
+		let volumes = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+		assert!(no_instance_on(&[], device));
+		assert!(no_instance_on(&volumes(&[r"\Device\HarddiskVolume3"]), device));
+		assert!(!no_instance_on(&volumes(&[r"\Device\HarddiskVolume3", r"\device\harddiskvolume6"]), device));
+		assert!(!no_instance_on(&volumes(&["D:"]), device));
+		assert!(!no_instance_on(&[], "D:"));
 	}
 
 	#[test]
