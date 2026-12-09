@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use sbx_guestfs::layout::{self, Event, Layout};
 use sbx_guestfs::share::{self, ShareSpec};
@@ -56,15 +56,13 @@ struct ShareArgs {
 	port: u16,
 	#[arg(long)]
 	user: String,
-	#[arg(long, env = "SBX_GUESTFS_SECRET", hide_env_values = true)]
-	secret: String,
 	#[arg(long)]
 	mount: Option<String>,
 }
 
-impl From<ShareArgs> for ShareSpec {
-	fn from(a: ShareArgs) -> Self {
-		ShareSpec { server: a.server, share: a.share, port: a.port, user: a.user, secret: a.secret, mount: a.mount }
+impl ShareArgs {
+	fn spec(self, secret: String) -> ShareSpec {
+		ShareSpec { server: self.server, share: self.share, port: self.port, user: self.user, secret, mount: self.mount }
 	}
 }
 
@@ -97,11 +95,12 @@ fn print(value: &impl serde::Serialize) -> Result<()> {
 fn main() -> Result<()> {
 	match Cli::parse().command {
 		Command::Map(args) => {
-			let root = share::map(&args.into())?;
+			let secret = std::env::var("SBX_GUESTFS_SECRET").context("reading SBX_GUESTFS_SECRET")?;
+			let root = share::map(&args.spec(secret))?;
 			print(&serde_json::json!({ "mapped": root }))?;
 		}
 		Command::Unmap(args) => {
-			share::unmap(&args.into())?;
+			share::unmap(&args.spec(String::new()))?;
 			print(&serde_json::json!({ "unmapped": true }))?;
 		}
 		Command::Apply(args) => {
