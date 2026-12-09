@@ -28,7 +28,7 @@ fn utf16_at(buf: &[u8], offset: u32, length: u32) -> Result<String> {
 	let Some(bytes) = buf.get(offset..offset + length) else {
 		bail!("bind filter mapping string at {offset}+{length} is outside the reply");
 	};
-	let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+	let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
 	Ok(String::from_utf16_lossy(&units))
 }
 
