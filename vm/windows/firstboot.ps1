@@ -8,6 +8,13 @@ if ($msi) {
   $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', 'C:\sbx\virtio-gt.log') -Wait -PassThru
   Write-Output "virtio-gt $msi exit $($p.ExitCode)"
 }
+$qga = Get-PSDrive -PSProvider FileSystem | ForEach-Object { Join-Path $_.Root 'guest-agent\qemu-ga-x86_64.msi' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($qga) {
+  $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$qga`"", '/qn', '/norestart', '/l*v', 'C:\sbx\qemu-ga.log') -Wait -PassThru
+  Write-Output "qemu-ga $qga exit $($p.ExitCode)"
+}
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -Name Type -Value NoSync
+Write-Output "windows time: $((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters').Type)"
 
 powercfg /change standby-timeout-ac 0
 powercfg /change monitor-timeout-ac 0

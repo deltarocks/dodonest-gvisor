@@ -55,6 +55,10 @@
               ${pkgs.bash}/bin/bash ${./vm/windows/tests/copy.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
               touch $out
             '';
+            sbx-win-vm-time-sync = pkgs.runCommand "sbx-win-vm-time-sync" { nativeBuildInputs = [ pkgs.socat ]; } ''
+              ${pkgs.bash}/bin/bash ${./vm/windows/tests/time-sync.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
+              touch $out
+            '';
           };
           shelly.shells.default = {
             inputsFrom = [ config.packages.default ];

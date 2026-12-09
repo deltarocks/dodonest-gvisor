@@ -16,7 +16,13 @@ usage: sbx-win-vm DIR COMMAND [ARGS]
                                boot the installed system (foreground);
                                --serial adds the virtio-serial port
                                org.remowt.agent on a listening unix socket;
-                               no share server runs unless --share and --smb
+                               no share server runs unless --share and --smb;
+                               the guest agent port org.qemu.guest_agent.0 is
+                               DIR/run/qga.sock; while the agent answers, the
+                               guest clock is checked every 10 s and set to 1 ms
+                               behind the host's when it is more than 3 ms or
+                               less than 0.5 ms behind (log:
+                               DIR/run/time-sync.log)
   copy DEST --ssh-port PORT --smb-port PORT [--lock FILE]
                                copy the stopped VM into the new directory DEST
                                (disks by reflink where the file system can,
@@ -37,6 +43,10 @@ EOF
 
 [ $# -ge 2 ] || usage
 dir=$(realpath -m "$1")
+sync_target=-1000
+sync_ahead=-500
+sync_behind=-3000
+sync_every=10
 cmd=$2
 shift 2
 
@@ -57,6 +67,71 @@ qmp() {
 lock_vm() {
 	exec 9>>"$dir/vm.lock"
 	flock -n 9 || { echo "$dir is in use or being copied ($dir/vm.lock is held)" >&2; exit 1; }
+}
+
+sync_sample() {
+	local line g t1 t2 first='' off
+	sync_offset=''
+	while :; do
+		t1=${EPOCHREALTIME/./}
+		printf '%s\n' '{"execute":"guest-get-time"}' >&"$qga_out" || return 1
+		IFS= read -r -t 2 line <&"$qga_in" || return 1
+		t2=${EPOCHREALTIME/./}
+		[[ $line =~ ^\{\"return\":\ *([0-9]+)\ *\}$ ]] || return 1
+		g=${BASH_REMATCH[1]}
+		off=$((g / 1000 - (t1 + t2) / 2))
+		[ -n "$sync_offset" ] && [ "$off" -le "$sync_offset" ] || sync_offset=$off
+		first=${first:-$t1}
+		[ $((t2 - first)) -lt 40000 ] || return 0
+	done
+}
+
+sync_check() {
+	local id=$1 line before
+	[ -n "$qga_in" ] && [ -n "$qga_out" ] || return 1
+	printf '{"execute":"guest-sync","arguments":{"id":%d}}\n' "$id" >&"$qga_out" || return 1
+	while IFS= read -r -t 3 line <&"$qga_in"; do
+		[ "${line//[[:space:]]/}" != "{\"return\":$id}" ] || break
+	done
+	[ "${line//[[:space:]]/}" = "{\"return\":$id}" ] || return 1
+	sync_sample || return 1
+	[ "$sync_offset" -gt "$sync_ahead" ] || [ "$sync_offset" -lt "$sync_behind" ] || return 0
+	before=$sync_offset
+	sync_set || return 1
+	[ "$sync_offset" -le "$sync_ahead" ] || sync_set || return 1
+	echo "$(date -u +%FT%T.%3NZ) guest clock was $before us off the host, set; $sync_offset us after"
+}
+
+sync_set() {
+	local line t
+	t=${EPOCHREALTIME/./}
+	printf '{"execute":"guest-set-time","arguments":{"time":%d}}\n' $(((t + sync_target + 500 + sync_comp) * 1000)) >&"$qga_out" || return 1
+	IFS= read -r -t 2 line <&"$qga_in" || return 1
+	[[ ${line//[[:space:]]/} == '{"return":{}}' ]] || return 1
+	sync_sample || return 1
+	sync_comp=$((sync_comp - (sync_offset - sync_target) / 2))
+	[ "${sync_comp#-}" -le 5000 ] || sync_comp=0
+}
+
+sync_time() {
+	local once=$1 sock=$dir/run/qga.sock id=0 state='' qga_in qga_out qga_pid sync_offset sync_comp=0
+	trap '' PIPE
+	while :; do
+		if [ -S "$sock" ]; then
+			coproc QGA { exec socat - "UNIX-CONNECT:$sock" 2>/dev/null; }
+			qga_in=${QGA[0]:-} qga_out=${QGA[1]:-} qga_pid=${QGA_PID:-}
+			while id=$((id + 1)) && sync_check "$id"; do
+				[ "$state" = synced ] || { state=synced; echo "$(date -u +%FT%T.%3NZ) guest agent answers, keeping the clock $((-sync_behind)) to $((-sync_ahead)) us behind the host"; }
+				[ "$once" = 0 ] || { kill "$qga_pid" 2>/dev/null || true; return 0; }
+				sleep "$sync_every"
+			done
+			[ -z "$qga_pid" ] || kill "$qga_pid" 2>/dev/null || true
+			[ -z "$qga_pid" ] || wait "$qga_pid" 2>/dev/null || true
+		fi
+		[ "$state" != synced ] || { state=waiting; echo "$(date -u +%FT%T.%3NZ) guest agent stopped answering"; }
+		[ "$once" = 0 ] || return 1
+		sleep "$sync_every"
+	done
 }
 
 holder() {
@@ -238,7 +313,7 @@ vm() {
 	done
 	cd "$dir"
 	local s
-	for s in run/swtpm.sock run/passt.sock run/qmp.sock run/vnc.sock run/virtiofs.sock; do
+	for s in run/swtpm.sock run/passt.sock run/qmp.sock run/vnc.sock run/virtiofs.sock run/qga.sock; do
 		[ ! -e "$s" ] || unlink "$s"
 	done
 	swtpm socket --tpm2 --tpmstate "dir=$dir/tpm" --ctrl "type=unixio,path=$dir/run/swtpm.sock" \
@@ -256,10 +331,12 @@ vm() {
 			>"$dir/run/virtiofsd.log" 2>&1 &
 		extra+=(-chardev "socket,id=fs0,path=$dir/run/virtiofs.sock" -device vhost-user-fs-pci,chardev=fs0,tag=ws)
 	fi
+	extra+=(-device virtio-serial-pci,id=vser0
+		-chardev "socket,id=qga,path=$dir/run/qga.sock,server=on,wait=off"
+		-device virtserialport,bus=vser0.0,chardev=qga,name=org.qemu.guest_agent.0)
 	if [ -n "$serial" ]; then
 		[ ! -S "$serial" ] || unlink "$serial"
-		extra+=(-device virtio-serial-pci,id=vser0
-			-chardev "socket,id=agent,path=$serial,server=on,wait=off"
+		extra+=(-chardev "socket,id=agent,path=$serial,server=on,wait=off"
 			-device virtserialport,bus=vser0.0,chardev=agent,name=org.remowt.agent)
 	fi
 	if [ -n "$share" ] && [ "$smb" = 1 ]; then
@@ -287,6 +364,7 @@ vm() {
 			done
 		) &
 	fi
+	[ "$mode" != run ] || sync_time 0 >"$dir/run/time-sync.log" 2>&1 &
 	exec qemu-system-x86_64 \
 		-name sbx-win-vm \
 		-machine q35,smm=on,accel=kvm,memory-backend=mem \
@@ -314,6 +392,7 @@ run) lock_vm; holder _vm run "$@" ;;
 copy) copy_vm "$@" ;;
 users) users_of ;;
 _vm) vm "$@" ;;
+_sync-time) sync_time 1 ;;
 wait-ready)
 	limit=${1:-3600}
 	start=$(date +%s)
