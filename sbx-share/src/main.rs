@@ -1,7 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use smb_server::{Access, LocalFsBackend, Share, SmbServer};
 
@@ -16,10 +17,16 @@ struct Cli {
 	share: String,
 	#[arg(long)]
 	user: String,
-	#[arg(long, env = "SBX_SHARE_SECRET", hide_env_values = true)]
-	secret: String,
 	#[arg(long)]
 	leases: bool,
+}
+
+fn secret(value: Result<String, std::env::VarError>) -> Result<String> {
+	let secret = value.context("reading SBX_SHARE_SECRET")?;
+	if secret.is_empty() {
+		bail!("SBX_SHARE_SECRET is empty");
+	}
+	Ok(secret)
 }
 
 #[tokio::main]
@@ -29,6 +36,7 @@ async fn main() -> Result<()> {
 		.with_writer(std::io::stderr)
 		.init();
 	let cli = Cli::parse();
+	let secret = secret(std::env::var("SBX_SHARE_SECRET"))?;
 	let backend = LocalFsBackend::new(&cli.dir)?.watch_host_changes(true).case_insensitive();
 	let share = Share::new(cli.share, backend)
 		.user(cli.user.clone(), Access::ReadWrite)
@@ -36,8 +44,9 @@ async fn main() -> Result<()> {
 		.change_notify(true);
 	let server = SmbServer::builder()
 		.listen(cli.listen)
-		.user(cli.user, cli.secret)
+		.user(cli.user, secret)
 		.require_signing(true)
+		.logon_throttle(0, Duration::ZERO)
 		.share(share)
 		.build()?;
 	server.bind().await?;
@@ -47,4 +56,25 @@ async fn main() -> Result<()> {
 		_ = tokio::signal::ctrl_c() => {}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use clap::CommandFactory;
+
+	#[test]
+	fn no_argument_takes_the_secret() {
+		assert!(Cli::command().get_arguments().all(|a| !a.get_id().as_str().contains("secret")));
+		let args = ["sbx-share", "--dir", "/srv", "--user", "u", "--secret", "s3cret"];
+		assert!(Cli::try_parse_from(args).is_err());
+		assert!(Cli::try_parse_from(&args[..5]).is_ok());
+	}
+
+	#[test]
+	fn the_secret_comes_from_the_environment_and_is_not_empty() {
+		assert_eq!(secret(Ok("s3cret".to_owned())).unwrap(), "s3cret");
+		assert!(secret(Ok(String::new())).is_err());
+		assert!(secret(Err(std::env::VarError::NotPresent)).is_err());
+	}
 }
