@@ -1,0 +1,3 @@
+= Sandbox packaging utilities
+
+Experimental, unverified, barely works
