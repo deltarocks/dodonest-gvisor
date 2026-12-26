@@ -173,6 +173,11 @@ const capturedGateway = "10.9.0.1"
 
 func startEgress(t *testing.T, dialer map[string]any, captured bool) *egress {
 	t.Helper()
+	return startEgressWith(t, map[string]any{"dialer": dialer}, captured)
+}
+
+func startEgressWith(t *testing.T, config map[string]any, captured bool) *egress {
+	t.Helper()
 	dir := t.TempDir()
 	e := &egress{control: dir + "/control"}
 	args := []string{"@self", "serve", "--control", e.control}
@@ -184,7 +189,7 @@ func startEgress(t *testing.T, dialer map[string]any, captured bool) *egress {
 			"-t", "none", "-u", "none", "-T", "none", "-U", "none", ";", "--"}, args...)
 	}
 	e.proc = start(t, args...)
-	line, _ := json.Marshal(map[string]any{"dialer": dialer})
+	line, _ := json.Marshal(config)
 	e.stdin.Write(append(line, '\n'))
 	e.wait(t, 0, 10*time.Second, is("event", "ready"))
 	return e

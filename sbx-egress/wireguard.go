@@ -330,7 +330,7 @@ func (w *wireguard) resolver() (netip.AddrPort, bool) {
 func (w *wireguard) dialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return nil, err
+		return w.tnet.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	}
 	return w.tnet.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(addr, port))
 }

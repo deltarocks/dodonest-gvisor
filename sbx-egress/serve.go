@@ -18,6 +18,7 @@ import (
 
 type config struct {
 	Dialer dialerConfig `json:"dialer"`
+	Socks  *socksConfig `json:"socks"`
 }
 
 type dialerConfig struct {
@@ -88,6 +89,7 @@ func serve(args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	up, err := newUpstream(ctx, cfg.Dialer, st)
+	socksCfg := cfg.Socks
 	cfg = config{}
 	if err != nil {
 		return err
@@ -98,7 +100,17 @@ func serve(args []string) error {
 		return err
 	}
 	d := &daemon{up: up, status: st, sessions: map[string]*session{}}
-	st.emit(map[string]any{"event": "ready"})
+	ready := map[string]any{"event": "ready"}
+	if socksCfg != nil {
+		socks, err := newSocksServer(*socksCfg, up)
+		if err != nil {
+			return err
+		}
+		defer socks.listener.Close()
+		go socks.serve(ctx)
+		ready["socks"] = socks.listener.Addr().String()
+	}
+	st.emit(ready)
 	go func() {
 		io.Copy(io.Discard, in)
 		listener.Close()
