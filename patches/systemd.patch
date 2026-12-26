@@ -1,0 +1,74 @@
+--- a/pkg/abi/linux/keyctl.go
++++ b/pkg/abi/linux/keyctl.go
+@@ -19,6 +19,7 @@
+ 
+ const (
+ 	KEY_SPEC_SESSION_KEYRING = -3
++	KEY_SPEC_USER_KEYRING    = -4
+ )
+ 
+ const (
+@@ -26,4 +27,5 @@
+ 	KEYCTL_JOIN_SESSION_KEYRING = 1
+ 	KEYCTL_SETPERM              = 5
+ 	KEYCTL_DESCRIBE             = 6
++	KEYCTL_LINK                 = 8
+ )
+--- a/pkg/sentry/syscalls/linux/sys_key.go
++++ b/pkg/sentry/syscalls/linux/sys_key.go
+@@ -37,6 +37,10 @@
+ 		return keyctlJoinSessionKeyring(t, args)
+ 	case linux.KEYCTL_SETPERM:
+ 		return keyctlSetPerm(t, args)
++	case linux.KEYCTL_LINK:
++		if args[1].Int() == linux.KEY_SPEC_USER_KEYRING && args[2].Int() == linux.KEY_SPEC_SESSION_KEYRING {
++			return 0, nil, nil
++		}
+ 	}
+ 	log.Debugf("Unimplemented keyctl operation: %d", args[0].Int())
+ 	kernel.IncrementUnimplementedSyscallCounter(sysno)
+--- a/pkg/sentry/syscalls/linux/sys_seccomp.go
++++ b/pkg/sentry/syscalls/linux/sys_seccomp.go
+@@ -19,6 +19,7 @@
+ 	"gvisor.dev/gvisor/pkg/bpf"
+ 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+ 	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/marshal/primitive"
+ 	"gvisor.dev/gvisor/pkg/sentry/arch"
+ 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+ )
+@@ -39,8 +40,34 @@
+ 	Filter uint64
+ }
+ 
++func seccompActionAvail(t *kernel.Task, flags uint64, addr hostarch.Addr) error {
++	if flags != 0 {
++		return linuxerr.EINVAL
++	}
++	var action uint32
++	if _, err := primitive.CopyUint32In(t, addr, &action); err != nil {
++		return err
++	}
++	switch linux.BPFAction(action) {
++	case linux.SECCOMP_RET_KILL_PROCESS,
++		linux.SECCOMP_RET_KILL_THREAD,
++		linux.SECCOMP_RET_TRAP,
++		linux.SECCOMP_RET_ERRNO,
++		linux.SECCOMP_RET_TRACE,
++		linux.SECCOMP_RET_LOG,
++		linux.SECCOMP_RET_ALLOW:
++		return nil
++	default:
++		return linuxerr.EOPNOTSUPP
++	}
++}
++
+ // seccomp applies a seccomp policy to the current task.
+ func seccomp(t *kernel.Task, mode, flags uint64, addr hostarch.Addr) (*kernel.SyscallControl, error) {
++	if mode == linux.SECCOMP_GET_ACTION_AVAIL {
++		return nil, seccompActionAvail(t, flags, addr)
++	}
++
+ 	// We only support SECCOMP_SET_MODE_FILTER at the moment.
+ 	if mode != linux.SECCOMP_SET_MODE_FILTER {
+ 		// Unsupported mode.
