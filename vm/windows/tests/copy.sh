@@ -90,4 +90,7 @@ rm "$work/extra.lock"
 cmp -s "$src/c.qcow2" "$work/b/c.qcow2" || fail "copy with --lock differs"
 echo "ok: honours an extra lock and releases it"
 
+EXPECT='--cpus takes a number' refuses 'a CPU count that is no number' "$vm" "$src" _vm run --cpus 0
+EXPECT='--memory takes a size' refuses 'a memory size without a unit' "$vm" "$src" _vm run --memory 16
+
 echo "all copy checks passed"

@@ -12,8 +12,12 @@ usage: sbx-win-vm DIR COMMAND [ARGS]
 
   create ISO [--user NAME] [--computer NAME] [--image NAME]
   install                      boot the ISO with the answer file (foreground)
-  run [--share DIR] [--smb] [--virtiofs] [--serial SOCKET]
-                               boot the installed system (foreground);
+  run [--share DIR] [--smb] [--virtiofs] [--serial SOCKET] [--cpus N]
+      [--memory SIZE]
+                               boot the installed system (foreground) with 8
+                               CPUs and 16G of memory unless told otherwise;
+                               the virtio balloon balloon0 in QMP takes memory
+                               back from the guest;
                                --serial adds the virtio-serial port
                                org.remowt.agent on a listening unix socket;
                                no share server runs unless --share and --smb;
@@ -301,16 +305,20 @@ create() {
 vm() {
 	local mode=$1
 	shift
-	local share='' smb=0 virtiofs=0 serial=''
+	local share='' smb=0 virtiofs=0 serial='' cpus=8 memory=16G
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--share) share=$(realpath "$2"); shift 2 ;;
 		--smb) smb=1; shift ;;
 		--virtiofs) virtiofs=1; shift ;;
 		--serial) serial=$(realpath -m "$2"); shift 2 ;;
+		--cpus) cpus=$2; shift 2 ;;
+		--memory) memory=$2; shift 2 ;;
 		*) usage ;;
 		esac
 	done
+	[[ $cpus =~ ^[1-9][0-9]*$ ]] || { echo "--cpus takes a number, not $cpus" >&2; exit 1; }
+	[[ $memory =~ ^[1-9][0-9]*[MG]$ ]] || { echo "--memory takes a size such as 16G, not $memory" >&2; exit 1; }
 	cd "$dir"
 	local s
 	for s in run/swtpm.sock run/passt.sock run/qmp.sock run/vnc.sock run/virtiofs.sock run/qga.sock; do
@@ -372,8 +380,8 @@ vm() {
 		-drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf/OVMF_CODE.ms.fd" \
 		-drive "if=pflash,format=raw,unit=1,file=$dir/ovmf-vars.fd" \
 		-cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
-		-smp 8 -m 16G \
-		-object memory-backend-memfd,id=mem,size=16G,share=on \
+		-smp "$cpus" -m "$memory" \
+		-object memory-backend-memfd,id=mem,size=$memory,share=on \
 		-chardev "socket,id=chrtpm,path=$dir/run/swtpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 \
 		-drive "file=$dir/c.qcow2,if=none,id=c,format=qcow2,discard=unmap" -device virtio-blk-pci,drive=c,bootindex=1 \
 		-drive "file=$dir/drivers.iso,media=cdrom,if=none,id=cd1,readonly=on" -device ide-cd,drive=cd1,bus=ide.1 \
@@ -382,7 +390,8 @@ vm() {
 		-vga std -display none -vnc "unix:$dir/run/vnc.sock" \
 		-qmp "unix:$dir/run/qmp.sock,server=on,wait=off" \
 		-rtc base=utc \
-		"${extra[@]}"
+		"${extra[@]}" \
+		-device virtio-balloon-pci,id=balloon0,free-page-reporting=on
 }
 
 case $cmd in
