@@ -11,6 +11,7 @@ usage() {
 usage: sbx-win-vm DIR COMMAND [ARGS]
 
   create ISO [--user NAME] [--computer NAME] [--image NAME]
+      [--product-key-file FILE]
   install                      boot the ISO with the answer file (foreground)
   run [--share DIR] [--smb] [--virtiofs] [--serial SOCKET] [--cpus N]
       [--memory SIZE]
@@ -33,6 +34,10 @@ usage: sbx-win-vm DIR COMMAND [ARGS]
                                UEFI variables, TPM state) with its own SSH
                                and SMB ports; refuses while a process uses DIR;
                                run, install and copy hold DIR/vm.lock
+  seal                         delete the answer file, which holds the password
+                               and the product key, once Windows is installed
+  compact                      write the system disk of the stopped VM again,
+                               compressed and without the blocks it discarded
   users                        list the processes that use DIR
   wait-ready [SECONDS]         wait until SSH answers and first boot is done
   ssh [COMMAND...]             run a command in the guest (PowerShell)
@@ -242,13 +247,18 @@ EOF
 
 create() {
 	[ $# -ge 1 ] || usage
-	local iso=$1 user=sbx computer=SBXWIN image='Windows 11 IoT Enterprise LTSC 2024'
+	local iso=$1 user=sbx computer=SBXWIN image='Windows 11 IoT Enterprise LTSC 2024' key=''
 	shift
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--user) user=$2; shift 2 ;;
 		--computer) computer=$2; shift 2 ;;
 		--image) image=$2; shift 2 ;;
+		--product-key-file)
+			key=$(tr -d '[:space:]' <"$2")
+			[[ $key =~ ^([A-Z0-9]{5}-){4}[A-Z0-9]{5}$ ]] || { echo "$2 holds no product key" >&2; exit 1; }
+			shift 2
+			;;
 		*) usage ;;
 		esac
 	done
@@ -277,8 +287,9 @@ create() {
 	done
 	local password
 	password=$(conf password)
-	PATHS=$paths USER_NAME=$user COMPUTER=$computer IMAGE=$image PASSWORD=$password awk '
-		{ gsub(/@USER@/, ENVIRON["USER_NAME"]); gsub(/@COMPUTER@/, ENVIRON["COMPUTER"]); gsub(/@IMAGE_NAME@/, ENVIRON["IMAGE"]); gsub(/@PASSWORD@/, ENVIRON["PASSWORD"]) }
+	[ -z "$key" ] || key="<Key>$key</Key>"
+	PRODUCT_KEY=$key PATHS=$paths USER_NAME=$user COMPUTER=$computer IMAGE=$image PASSWORD=$password awk '
+		{ gsub(/@USER@/, ENVIRON["USER_NAME"]); gsub(/@COMPUTER@/, ENVIRON["COMPUTER"]); gsub(/@IMAGE_NAME@/, ENVIRON["IMAGE"]); gsub(/@PASSWORD@/, ENVIRON["PASSWORD"]); gsub(/@PRODUCT_KEY@/, ENVIRON["PRODUCT_KEY"]) }
 		/@DRIVER_PATHS@/ { printf "%s", ENVIRON["PATHS"]; next }
 		{ print }
 	' "$data/autounattend.xml.in" >"$dir/media/unattend/autounattend.xml"
@@ -300,6 +311,25 @@ create() {
 	printf '%s\n%s\n' "$password" "$password" |
 		sbx-run unshare --map-root-user -- smbpasswd -c "$dir/smb/smb.conf" -a -s root >/dev/null
 	echo "created $dir"
+}
+
+seal() {
+	lock_vm
+	rm -rf "$dir/media/unattend" "$dir/unattend.iso"
+	echo "sealed $dir"
+}
+
+compact() {
+	lock_vm
+	local users before
+	users=$(users_of)
+	[ -z "$users" ] || { printf '%s is in use:\n%s\n' "$dir" "$users" >&2; exit 1; }
+	before=$(du -B1 "$dir/c.qcow2" | cut -f1)
+	rm -f "$dir/c.qcow2.new"
+	qemu-img convert -c -O qcow2 -o compression_type=zstd "$dir/c.qcow2" "$dir/c.qcow2.new"
+	qemu-img compare -q "$dir/c.qcow2" "$dir/c.qcow2.new" || { rm -f "$dir/c.qcow2.new"; echo "the compressed disk differs" >&2; exit 1; }
+	mv "$dir/c.qcow2.new" "$dir/c.qcow2"
+	echo "compacted $dir/c.qcow2 from $before to $(du -B1 "$dir/c.qcow2" | cut -f1) bytes"
 }
 
 vm() {
@@ -400,6 +430,8 @@ install) lock_vm; holder _vm install "$@" ;;
 run) lock_vm; holder _vm run "$@" ;;
 copy) copy_vm "$@" ;;
 users) users_of ;;
+seal) seal ;;
+compact) compact ;;
 _vm) vm "$@" ;;
 _sync-time) sync_time 1 ;;
 wait-ready)

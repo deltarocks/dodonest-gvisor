@@ -93,4 +93,28 @@ echo "ok: honours an extra lock and releases it"
 EXPECT='--cpus takes a number' refuses 'a CPU count that is no number' "$vm" "$src" _vm run --cpus 0
 EXPECT='--memory takes a size' refuses 'a memory size without a unit' "$vm" "$src" _vm run --memory 16
 
+rm "$src/c.qcow2"
+qemu-img create -q -f qcow2 "$src/c.qcow2" 64M
+head -c 8388608 /dev/zero | tr '\0' a >"$work/raw"
+qemu-img convert -O qcow2 "$work/raw" "$src/c.qcow2"
+cp "$src/c.qcow2" "$work/before.qcow2"
+"$vm" "$src" compact >"$work/out"
+qemu-img compare -q "$work/before.qcow2" "$src/c.qcow2" || fail "compact changed the disk's content"
+[ "$(stat -c %s "$src/c.qcow2")" -lt "$(stat -c %s "$work/before.qcow2")" ] || fail "compact did not shrink: $(cat "$work/out")"
+[ ! -e "$src/c.qcow2.new" ] || fail "compact left its work file"
+echo "ok: compact shrinks the system disk and keeps its content"
+
+echo AAAAA-BBBBB-CCCCC-DDDDD-EEEEE >"$work/key"
+echo iso >"$work/win.iso"
+"$vm" "$work/new" create "$work/win.iso" --product-key-file "$work/key" >/dev/null
+grep -q '<ProductKey><Key>AAAAA-BBBBB-CCCCC-DDDDD-EEEEE</Key><WillShowUI>' "$work/new/media/unattend/autounattend.xml" || fail "no product key in the answer file"
+"$vm" "$work/new" seal >/dev/null
+[ ! -e "$work/new/unattend.iso" ] && [ ! -e "$work/new/media/unattend" ] || fail "seal left the answer file"
+[ -e "$work/new/drivers.iso" ] || fail "seal took the drivers"
+"$vm" "$work/plain" create "$work/win.iso" >/dev/null
+grep -q '<ProductKey><WillShowUI>' "$work/plain/media/unattend/autounattend.xml" || fail "a product key without one given"
+echo nonsense >"$work/key"
+EXPECT='holds no product key' refuses 'a file without a product key' "$vm" "$work/bad" create "$work/win.iso" --product-key-file "$work/key"
+echo "ok: create takes a product key and seal removes the answer file"
+
 echo "all copy checks passed"

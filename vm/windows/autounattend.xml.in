@@ -40,7 +40,7 @@
         <AcceptEula>true</AcceptEula>
         <FullName>@USER@</FullName>
         <Organization>@USER@</Organization>
-        <ProductKey><WillShowUI>Never</WillShowUI></ProductKey>
+        <ProductKey>@PRODUCT_KEY@<WillShowUI>Never</WillShowUI></ProductKey>
       </UserData>
     </component>
   </settings>
