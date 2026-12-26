@@ -47,12 +47,13 @@ buildGo127Module (finalAttrs: {
   doCheck = false;
 
   postConfigure = ''
-    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot vendor/gvisor.dev/gvisor/runsc/fsgofer vendor/gvisor.dev/gvisor/runsc/cmd vendor/gvisor.dev/gvisor/pkg/sentry/control
+    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot vendor/gvisor.dev/gvisor/runsc/fsgofer vendor/gvisor.dev/gvisor/runsc/cmd vendor/gvisor.dev/gvisor/pkg/sentry/control vendor/gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/ramfs.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/storefs.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/portforward.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/exec-die-with-client.patch}
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/gofer-owner.patch}
   '';
 
   postBuild = ''

@@ -1,0 +1,292 @@
+--- a/pkg/sentry/fsimpl/gofer/directfs_inode.go
++++ b/pkg/sentry/fsimpl/gofer/directfs_inode.go
+@@ -172,10 +172,10 @@
+ 			temp.i.inode.init(&temp.i)
+ 			inode := &temp.i.inode
+ 			if stat.Mask&linux.STATX_UID != 0 {
+-				inode.uid = atomicbitops.FromUint32(stat.Uid)
++				inode.uid = atomicbitops.FromUint32(fs.dentryUID(lisafs.UID(stat.Uid)))
+ 			}
+ 			if stat.Mask&linux.STATX_GID != 0 {
+-				inode.gid = atomicbitops.FromUint32(stat.Gid)
++				inode.gid = atomicbitops.FromUint32(fs.dentryGID(lisafs.GID(stat.Gid)))
+ 			}
+ 			if stat.Mask&linux.STATX_SIZE != 0 {
+ 				inode.size = atomicbitops.FromUint64(stat.Size)
+@@ -386,10 +386,10 @@
+ 		i.inode.mode.Store(uint32(stat.Mode))
+ 	}
+ 	if stat.Mask&linux.STATX_UID != 0 {
+-		i.inode.uid.Store(stat.Uid)
++		i.inode.uid.Store(i.fs.dentryUID(lisafs.UID(stat.Uid)))
+ 	}
+ 	if stat.Mask&linux.STATX_GID != 0 {
+-		i.inode.gid.Store(stat.Gid)
++		i.inode.gid.Store(i.fs.dentryGID(lisafs.GID(stat.Gid)))
+ 	}
+ 	if stat.Blksize != 0 {
+ 		i.inode.blockSize.Store(stat.Blksize)
+@@ -548,7 +548,7 @@
+ 		if stat.Mask&unix.STATX_GID != 0 {
+ 			gid = auth.KGID(stat.GID)
+ 		}
+-		if err := fchown(i.controlFD, uid, gid); err != nil {
++		if err := fchown(i.controlFD, i.fs.remoteUID(uid), i.fs.remoteGID(gid)); err != nil {
+ 			failureMask |= stat.Mask & (unix.STATX_UID | unix.STATX_GID)
+ 			failureErr = err
+ 		}
+@@ -711,7 +711,7 @@
+ 		return nil, err
+ 	}
+ 
+-	if err := fchown(childFD, uid, gid); err != nil {
++	if err := fchown(childFD, i.fs.remoteUID(uid), i.fs.remoteGID(gid)); err != nil {
+ 		deleteChild()
+ 		_ = unix.Close(childFD)
+ 		return nil, err
+@@ -766,7 +766,7 @@
+ 		return nil, err
+ 	}
+ 	sockType := opts.Endpoint.(transport.Endpoint).Type()
+-	childInode, boundSocketFD, err := i.controlFDLisa.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
++	childInode, boundSocketFD, err := i.controlFDLisa.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(i.fs.remoteUID(creds.EffectiveKUID)), lisafs.GID(i.fs.remoteGID(creds.EffectiveKGID)))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+--- a/pkg/sentry/fsimpl/gofer/gofer.go
++++ b/pkg/sentry/fsimpl/gofer/gofer.go
+@@ -83,6 +83,8 @@
+ 	moptAname                    = "aname"
+ 	moptDfltUID                  = "dfltuid"
+ 	moptDfltGID                  = "dfltgid"
++	moptOwnerUID                 = "owner_uid"
++	moptOwnerGID                 = "owner_gid"
+ 	moptCache                    = "cache"
+ 	moptDcache                   = "dcache"
+ 	moptForcePageCache           = "force_page_cache"
+@@ -111,7 +113,7 @@
+ )
+ 
+ // SupportedMountOptions is the set of mount options that can be set externally.
+-var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache}
++var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache, moptOwnerUID, moptOwnerGID}
+ 
+ const (
+ 	defaultMaxCachedDentries  = 1000
+@@ -305,6 +307,9 @@
+ 	dfltuid auth.KUID
+ 	dfltgid auth.KGID
+ 
++	ownerUID auth.KUID
++	ownerGID auth.KGID
++
+ 	// dcache is the maximum number of dentries that can be cached. This is
+ 	// effective only if globalDentryCache is not being used.
+ 	dcache uint64
+@@ -566,6 +571,27 @@
+ 		fsopts.dfltgid = auth.KGID(dfltgid)
+ 	}
+ 
++	fsopts.ownerUID = auth.NoID
++	if ownerUIDStr, ok := mopts[moptOwnerUID]; ok {
++		delete(mopts, moptOwnerUID)
++		ownerUID, err := strconv.ParseUint(ownerUIDStr, 10, 32)
++		if err != nil || !auth.KUID(ownerUID).Ok() {
++			ctx.Warningf("gofer.FilesystemType.GetFilesystem: invalid owner UID: %s=%s", moptOwnerUID, ownerUIDStr)
++			return nil, nil, linuxerr.EINVAL
++		}
++		fsopts.ownerUID = auth.KUID(ownerUID)
++	}
++	fsopts.ownerGID = auth.NoID
++	if ownerGIDStr, ok := mopts[moptOwnerGID]; ok {
++		delete(mopts, moptOwnerGID)
++		ownerGID, err := strconv.ParseUint(ownerGIDStr, 10, 32)
++		if err != nil || !auth.KGID(ownerGID).Ok() {
++			ctx.Warningf("gofer.FilesystemType.GetFilesystem: invalid owner GID: %s=%s", moptOwnerGID, ownerGIDStr)
++			return nil, nil, linuxerr.EINVAL
++		}
++		fsopts.ownerGID = auth.KGID(ownerGID)
++	}
++
+ 	// Handle simple flags.
+ 	if _, ok := mopts[moptDisableFileHandleSharing]; ok {
+ 		delete(mopts, moptDisableFileHandleSharing)
+@@ -1624,20 +1650,40 @@
+ 	)
+ }
+ 
+-func dentryUID(uid lisafs.UID) uint32 {
++func (fs *filesystem) dentryUID(uid lisafs.UID) uint32 {
+ 	if !uid.Ok() {
+ 		return uint32(auth.OverflowUID)
+ 	}
++	if uid == 0 && fs.opts.ownerUID.Ok() {
++		return uint32(fs.opts.ownerUID)
++	}
+ 	return uint32(uid)
+ }
+ 
+-func dentryGID(gid lisafs.GID) uint32 {
++func (fs *filesystem) dentryGID(gid lisafs.GID) uint32 {
+ 	if !gid.Ok() {
+ 		return uint32(auth.OverflowGID)
+ 	}
++	if gid == 0 && fs.opts.ownerGID.Ok() {
++		return uint32(fs.opts.ownerGID)
++	}
+ 	return uint32(gid)
+ }
+ 
++func (fs *filesystem) remoteUID(uid auth.KUID) auth.KUID {
++	if uid.Ok() && uid == fs.opts.ownerUID {
++		return 0
++	}
++	return uid
++}
++
++func (fs *filesystem) remoteGID(gid auth.KGID) auth.KGID {
++	if gid.Ok() && gid == fs.opts.ownerGID {
++		return 0
++	}
++	return gid
++}
++
+ // IncRef implements vfs.DentryImpl.IncRef.
+ func (d *dentry) IncRef() {
+ 	// d.refs may be 0 if d.inode.fs.renameMu is locked, which serializes against
+--- a/pkg/sentry/fsimpl/gofer/gofer_state_autogen.go
++++ b/pkg/sentry/fsimpl/gofer/gofer_state_autogen.go
+@@ -284,6 +284,8 @@
+ 		"disableFifoOpen",
+ 		"charDevicePolicy",
+ 		"directfs",
++		"ownerUID",
++		"ownerGID",
+ 	}
+ }
+ 
+@@ -305,6 +307,8 @@
+ 	stateSinkObject.Save(10, &f.disableFifoOpen)
+ 	stateSinkObject.Save(11, &f.charDevicePolicy)
+ 	stateSinkObject.Save(12, &f.directfs)
++	stateSinkObject.Save(13, &f.ownerUID)
++	stateSinkObject.Save(14, &f.ownerGID)
+ }
+ 
+ func (f *filesystemOptions) afterLoad(context.Context) {}
+@@ -324,6 +328,8 @@
+ 	stateSourceObject.Load(10, &f.disableFifoOpen)
+ 	stateSourceObject.Load(11, &f.charDevicePolicy)
+ 	stateSourceObject.Load(12, &f.directfs)
++	stateSourceObject.Load(13, &f.ownerUID)
++	stateSourceObject.Load(14, &f.ownerGID)
+ }
+ 
+ func (c *charDevicePolicy) StateTypeName() string {
+--- a/pkg/sentry/fsimpl/gofer/inode_impl.go
++++ b/pkg/sentry/fsimpl/gofer/inode_impl.go
+@@ -237,7 +237,10 @@
+ func (d *dentry) setStatLocked(ctx context.Context, stat *linux.Statx) (uint32, error, error) {
+ 	switch it := d.inode.impl.(type) {
+ 	case *lisafsInode:
+-		return it.controlFD.SetStat(ctx, stat)
++		remote := *stat
++		remote.UID = uint32(it.fs.remoteUID(auth.KUID(stat.UID)))
++		remote.GID = uint32(it.fs.remoteGID(auth.KGID(stat.GID)))
++		return it.controlFD.SetStat(ctx, &remote)
+ 	case *directfsInode:
+ 		failureMask, failureErr := it.setStatLocked(ctx, stat, d)
+ 		return failureMask, failureErr, nil
+@@ -458,8 +461,8 @@
+ 	euid := lisafs.NoUID
+ 	egid := lisafs.NoGID
+ 	if creds != nil {
+-		euid = lisafs.UID(creds.EffectiveKUID)
+-		egid = lisafs.GID(creds.EffectiveKGID)
++		euid = lisafs.UID(d.inode.fs.remoteUID(creds.EffectiveKUID))
++		egid = lisafs.GID(d.inode.fs.remoteGID(creds.EffectiveKGID))
+ 	}
+ 	switch it := d.inode.impl.(type) {
+ 	case *lisafsInode:
+@@ -558,7 +561,7 @@
+ 
+ 			// Recreate directories that were created during volume mounting, since
+ 			// during restore we don't attempt to remount them.
+-			inode, err = controlFD.MkdirAt(ctx, d.name, linux.FileMode(it.mode.Load()), lisafs.UID(it.uid.Load()), lisafs.GID(it.gid.Load()))
++			inode, err = controlFD.MkdirAt(ctx, d.name, linux.FileMode(it.mode.Load()), lisafs.UID(it.fs.remoteUID(auth.KUID(it.uid.Load()))), lisafs.GID(it.fs.remoteGID(auth.KGID(it.gid.Load()))))
+ 			if err != nil {
+ 				return fmt.Errorf("failed to create mountpoint directory at %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)
+ 			}
+--- a/pkg/sentry/fsimpl/gofer/lisafs_inode.go
++++ b/pkg/sentry/fsimpl/gofer/lisafs_inode.go
+@@ -152,10 +152,10 @@
+ 			temp.i.inode.init(&temp.i)
+ 			inode := &temp.i.inode
+ 			if ino.Stat.Mask&linux.STATX_UID != 0 {
+-				inode.uid = atomicbitops.FromUint32(dentryUID(lisafs.UID(ino.Stat.UID)))
++				inode.uid = atomicbitops.FromUint32(fs.dentryUID(lisafs.UID(ino.Stat.UID)))
+ 			}
+ 			if ino.Stat.Mask&linux.STATX_GID != 0 {
+-				inode.gid = atomicbitops.FromUint32(dentryGID(lisafs.GID(ino.Stat.GID)))
++				inode.gid = atomicbitops.FromUint32(fs.dentryGID(lisafs.GID(ino.Stat.GID)))
+ 			}
+ 			if ino.Stat.Mask&linux.STATX_SIZE != 0 {
+ 				inode.size = atomicbitops.FromUint64(ino.Stat.Size)
+@@ -292,10 +292,10 @@
+ 		i.inode.mode.Store(uint32(stat.Mode))
+ 	}
+ 	if stat.Mask&linux.STATX_UID != 0 {
+-		i.inode.uid.Store(dentryUID(lisafs.UID(stat.UID)))
++		i.inode.uid.Store(i.fs.dentryUID(lisafs.UID(stat.UID)))
+ 	}
+ 	if stat.Mask&linux.STATX_GID != 0 {
+-		i.inode.gid.Store(dentryGID(lisafs.GID(stat.GID)))
++		i.inode.gid.Store(i.fs.dentryGID(lisafs.GID(stat.GID)))
+ 	}
+ 	if stat.Blksize != 0 {
+ 		i.inode.blockSize.Store(stat.Blksize)
+@@ -473,7 +473,7 @@
+ 
+ func (i *lisafsInode) mknod(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions) (*dentry, error) {
+ 	if _, ok := opts.Endpoint.(transport.HostBoundEndpoint); !ok {
+-		childInode, err := i.controlFD.MknodAt(ctx, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID), opts.DevMinor, opts.DevMajor)
++		childInode, err := i.controlFD.MknodAt(ctx, name, opts.Mode, lisafs.UID(i.fs.remoteUID(creds.EffectiveKUID)), lisafs.GID(i.fs.remoteGID(creds.EffectiveKGID)), opts.DevMinor, opts.DevMajor)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -482,7 +482,7 @@
+ 
+ 	// This mknod(2) is coming from unix bind(2), as opts.Endpoint is set.
+ 	sockType := opts.Endpoint.(transport.Endpoint).Type()
+-	childInode, boundSocketFD, err := i.controlFD.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
++	childInode, boundSocketFD, err := i.controlFD.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(i.fs.remoteUID(creds.EffectiveKUID)), lisafs.GID(i.fs.remoteGID(creds.EffectiveKGID)))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -515,7 +515,7 @@
+ }
+ 
+ func (i *lisafsInode) mkdir(ctx context.Context, name string, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool) (*dentry, error) {
+-	childDirInode, err := i.controlFD.MkdirAt(ctx, name, mode, lisafs.UID(uid), lisafs.GID(gid))
++	childDirInode, err := i.controlFD.MkdirAt(ctx, name, mode, lisafs.UID(i.fs.remoteUID(uid)), lisafs.GID(i.fs.remoteGID(gid)))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -526,7 +526,7 @@
+ }
+ 
+ func (i *lisafsInode) symlink(ctx context.Context, name, target string, creds *auth.Credentials) (*dentry, error) {
+-	symlinkInode, err := i.controlFD.SymlinkAt(ctx, name, target, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
++	symlinkInode, err := i.controlFD.SymlinkAt(ctx, name, target, lisafs.UID(i.fs.remoteUID(creds.EffectiveKUID)), lisafs.GID(i.fs.remoteGID(creds.EffectiveKGID)))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -534,7 +534,7 @@
+ }
+ 
+ func (i *lisafsInode) openCreate(ctx context.Context, name string, flags uint32, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool) (*dentry, handle, error) {
+-	ino, openFD, hostFD, err := i.controlFD.OpenCreateAt(ctx, name, flags, mode, lisafs.UID(uid), lisafs.GID(gid))
++	ino, openFD, hostFD, err := i.controlFD.OpenCreateAt(ctx, name, flags, mode, lisafs.UID(i.fs.remoteUID(uid)), lisafs.GID(i.fs.remoteGID(gid)))
+ 	if err != nil {
+ 		return nil, noHandle, err
+ 	}
