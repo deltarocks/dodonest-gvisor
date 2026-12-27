@@ -1,0 +1,256 @@
+--- a/pkg/lisafs/statx.go
++++ b/pkg/lisafs/statx.go
+@@ -112,3 +112,8 @@
+ 
+ // SizeOfStatx is the size of a Statx struct.
+ var SizeOfStatx = (*Statx)(nil).SizeBytes()
++
++// StatxVolatile is set by servers in Statx.Mask of a walked file whose name may
++// be taken away while its mount is served. It is STATX__RESERVED, which
++// statx(2) never returns.
++const StatxVolatile = 0x80000000
+--- a/pkg/sentry/fsimpl/gofer/directory.go
++++ b/pkg/sentry/fsimpl/gofer/directory.go
+@@ -33,6 +33,13 @@
+ 	return d.inode.fileType() == linux.S_IFDIR
+ }
+ 
++// hasVolatileEntries returns whether entries of d may change remotely although
++// d's own metadata is cached. See filesystemOptions.volatileRoot.
++func (d *dentry) hasVolatileEntries() bool {
++	fs := d.inode.fs
++	return fs.opts.volatileRoot && d == fs.root && !d.inode.isSynthetic()
++}
++
+ // cacheNewChildLocked will cache the new child dentry, and will panic if a
+ // non-negative child is already cached. It is the caller's responsibility to
+ // check that the child does not exist before calling this method.
+@@ -77,7 +84,7 @@
+ 	// this makes remote lookup unavoidable), or if d.inode.isSynthetic() (in which
+ 	// case the only files in the directory are those for which a dentry exists
+ 	// in d.children). Instead, just delete any previously-cached dentry.
+-	if d.inode.fs.opts.interop == InteropModeShared || d.inode.isSynthetic() {
++	if d.inode.fs.opts.interop == InteropModeShared || d.inode.isSynthetic() || d.hasVolatileEntries() {
+ 		delete(d.children, name)
+ 		return
+ 	}
+@@ -266,7 +273,7 @@
+ 	}
+ 	var realChildren map[string]struct{}
+ 	if !d.inode.isSynthetic() {
+-		if d.syntheticChildren != 0 && d.inode.fs.opts.interop == InteropModeShared {
++		if d.syntheticChildren != 0 && (d.inode.fs.opts.interop == InteropModeShared || d.hasVolatileEntries()) {
+ 			// Record the set of children d actually has so that we don't emit
+ 			// duplicate entries for synthetic children.
+ 			realChildren = make(map[string]struct{})
+@@ -313,7 +320,7 @@
+ 		}
+ 	}
+ 	// Cache dirents for future directoryFDs if permitted.
+-	if d.inode.cachedMetadataAuthoritative() {
++	if d.inode.cachedMetadataAuthoritative() && !d.hasVolatileEntries() {
+ 		d.dirents = dirents
+ 		d.childrenSet = make(map[string]struct{}, len(dirents))
+ 		for _, dirent := range d.dirents {
+--- a/pkg/sentry/fsimpl/gofer/filesystem.go
++++ b/pkg/sentry/fsimpl/gofer/filesystem.go
+@@ -2034,6 +2034,9 @@
+ 	if fs.opts.overlayfsStaleRead {
+ 		optsKV = append(optsKV, mopt{moptOverlayfsStaleRead, nil})
+ 	}
++	if fs.opts.volatileRoot {
++		optsKV = append(optsKV, mopt{moptVolatileRoot, nil})
++	}
+ 	if fs.opts.directfs.enabled {
+ 		optsKV = append(optsKV, mopt{moptDirectfs, nil})
+ 	}
+--- a/pkg/sentry/fsimpl/gofer/gofer.go
++++ b/pkg/sentry/fsimpl/gofer/gofer.go
+@@ -85,6 +85,7 @@
+ 	moptDfltGID                  = "dfltgid"
+ 	moptOwnerUID                 = "owner_uid"
+ 	moptOwnerGID                 = "owner_gid"
++	moptVolatileRoot             = "volatile_root"
+ 	moptCache                    = "cache"
+ 	moptDcache                   = "dcache"
+ 	moptForcePageCache           = "force_page_cache"
+@@ -113,7 +114,7 @@
+ )
+ 
+ // SupportedMountOptions is the set of mount options that can be set externally.
+-var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache, moptOwnerUID, moptOwnerGID}
++var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache, moptOwnerUID, moptOwnerGID, moptVolatileRoot}
+ 
+ const (
+ 	defaultMaxCachedDentries  = 1000
+@@ -310,6 +311,11 @@
+ 	ownerUID auth.KUID
+ 	ownerGID auth.KGID
+ 
++	// If volatileRoot is true, entries of the mount's root directory may come
++	// and go remotely whatever interop says: misses and listings of it are not
++	// cached, and cached children with dentry.volatile are checked on lookup.
++	volatileRoot bool
++
+ 	// dcache is the maximum number of dentries that can be cached. This is
+ 	// effective only if globalDentryCache is not being used.
+ 	dcache uint64
+@@ -627,6 +633,10 @@
+ 		delete(mopts, moptOverlayfsStaleRead)
+ 		fsopts.overlayfsStaleRead = true
+ 	}
++	if _, ok := mopts[moptVolatileRoot]; ok {
++		delete(mopts, moptVolatileRoot)
++		fsopts.volatileRoot = true
++	}
+ 	if _, ok := mopts[moptDirectfs]; ok {
+ 		delete(mopts, moptDirectfs)
+ 		fsopts.directfs.enabled = true
+@@ -1189,6 +1199,10 @@
+ 	// deleted. It is accessed using atomic memory operations.
+ 	deleted atomicbitops.Uint32
+ 
++	// If volatile is true, the server marked this dentry with
++	// lisafs.StatxVolatile. volatile is immutable.
++	volatile bool
++
+ 	// cachingMu is used to synchronize concurrent dentry caching attempts on
+ 	// this dentry.
+ 	cachingMu sync.Mutex `state:"nosave"`
+--- a/pkg/sentry/fsimpl/gofer/gofer_state_autogen.go
++++ b/pkg/sentry/fsimpl/gofer/gofer_state_autogen.go
+@@ -286,6 +286,7 @@
+ 		"directfs",
+ 		"ownerUID",
+ 		"ownerGID",
++		"volatileRoot",
+ 	}
+ }
+ 
+@@ -309,6 +310,7 @@
+ 	stateSinkObject.Save(12, &f.directfs)
+ 	stateSinkObject.Save(13, &f.ownerUID)
+ 	stateSinkObject.Save(14, &f.ownerGID)
++	stateSinkObject.Save(15, &f.volatileRoot)
+ }
+ 
+ func (f *filesystemOptions) afterLoad(context.Context) {}
+@@ -330,6 +332,7 @@
+ 	stateSourceObject.Load(12, &f.directfs)
+ 	stateSourceObject.Load(13, &f.ownerUID)
+ 	stateSourceObject.Load(14, &f.ownerGID)
++	stateSourceObject.Load(15, &f.volatileRoot)
+ }
+ 
+ func (c *charDevicePolicy) StateTypeName() string {
+@@ -570,6 +573,7 @@
+ 		"children",
+ 		"syntheticChildren",
+ 		"forMountpoint",
++		"volatile",
+ 	}
+ }
+ 
+@@ -590,6 +594,7 @@
+ 	stateSinkObject.Save(9, &d.children)
+ 	stateSinkObject.Save(10, &d.syntheticChildren)
+ 	stateSinkObject.Save(11, &d.forMountpoint)
++	stateSinkObject.Save(12, &d.volatile)
+ }
+ 
+ // +checklocksignore
+@@ -605,6 +610,7 @@
+ 	stateSourceObject.Load(9, &d.children)
+ 	stateSourceObject.Load(10, &d.syntheticChildren)
+ 	stateSourceObject.Load(11, &d.forMountpoint)
++	stateSourceObject.Load(12, &d.volatile)
+ 	stateSourceObject.LoadValue(2, new(*dentry), func(y any) { d.loadParent(ctx, y.(*dentry)) })
+ 	stateSourceObject.AfterLoad(func() { d.afterLoad(ctx) })
+ }
+--- a/pkg/sentry/fsimpl/gofer/lisafs_inode.go
++++ b/pkg/sentry/fsimpl/gofer/lisafs_inode.go
+@@ -195,6 +195,7 @@
+ 			return inode
+ 		})
+ 
++	temp.d.volatile = ino.Stat.Mask&lisafs.StatxVolatile != 0
+ 	temp.d.init()
+ 	// If this dentry adopted a cached inode that already carries a bound-socket
+ 	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
+--- a/pkg/sentry/fsimpl/gofer/revalidate.go
++++ b/pkg/sentry/fsimpl/gofer/revalidate.go
+@@ -48,6 +48,9 @@
+ 	// Revalidation is done even if start is synthetic in case the path is
+ 	// something like: ../non_synthetic_file.
+ 	if fs.opts.interop != InteropModeShared {
++		if fs.opts.volatileRoot {
++			return fs.revalidateRootEntries(ctx, rpOrig, start, ds)
++		}
+ 		return nil
+ 	}
+ 
+@@ -58,6 +61,48 @@
+ 	return err
+ }
+ 
++// revalidateRootEntries checks the entries of fs.root that rpOrig walks through.
++//
++// Preconditions:
++//   - fs.renameMu must be locked.
++//   - InteropModeShared is not in effect.
++func (fs *filesystem) revalidateRootEntries(ctx context.Context, rpOrig resolvingPath, start *dentry, ds **[]*dentry) error {
++	rp := rpOrig.copy()
++	defer rp.Release(ctx)
++	for d := start; !rp.done(); rp.Advance() {
++		name := rp.Component()
++		if name == "." {
++			continue
++		}
++		if name == ".." {
++			parent := d.parent.Load()
++			if isRoot, err := rp.CheckRoot(ctx, &d.vfsd); err != nil {
++				return nil
++			} else if isRoot || parent == nil {
++				continue
++			}
++			if err := rp.CheckMount(ctx, &parent.vfsd); err != nil {
++				return nil
++			}
++			d = parent
++			continue
++		}
++		if d.hasVolatileEntries() {
++			if err := fs.revalidateOne(ctx, rp.VirtualFilesystem(), d, name, ds); err != nil {
++				return err
++			}
++		}
++		d.childrenMu.Lock()
++		child := d.children[name]
++		d.childrenMu.Unlock()
++		if child == nil || child.inode.isSymlink() {
++			return nil
++		}
++		d = child
++	}
++	return nil
++}
++
+ // revalidateOne does the same as revalidatePath, but checks a single dentry.
+ //
+ // Preconditions:
+@@ -67,14 +112,14 @@
+ 	// Skip revalidation for interop mode different than InteropModeShared or
+ 	// if the parent is synthetic (child must be synthetic too, but it cannot be
+ 	// replaced without first replacing the parent).
+-	if parent.inode.cachedMetadataAuthoritative() {
++	if parent.inode.cachedMetadataAuthoritative() && !parent.hasVolatileEntries() {
+ 		return nil
+ 	}
+ 
+ 	parent.childrenMu.Lock()
+ 	child, ok := parent.children[name]
+ 	parent.childrenMu.Unlock()
+-	if !ok {
++	if !ok || (parent.inode.cachedMetadataAuthoritative() && !child.volatile) {
+ 		return nil
+ 	}
