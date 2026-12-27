@@ -3,6 +3,8 @@
 /.direnv
 /sbx-run/target
 /sbx-egress/sbx-egress
+/sbx-cache/target
+/sbx-cachefs/target
 /sbx-guestfs/target
 /sbx-share/target
 /vendor/smb-server/target

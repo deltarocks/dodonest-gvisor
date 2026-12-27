@@ -1,0 +1,119 @@
+import("specializer:bytes", bool, void, varu64);
+import("specializer:protodef", container, array, option, pstring);
+import("specializer:bifrostlink", watch);
+
+def(text) {
+	export;
+} => pstring(Count: varu64);
+
+namespace(cachefs) {
+	@display("{message}")
+	error(Failed) {
+		field(message) => text;
+	};
+
+	@display("{dir} is not empty")
+	error(NotEmpty) {
+		field(dir) => text;
+	};
+
+	@display("the daemon is stopping")
+	error(Stopping);
+
+	throws(Failed, NotEmpty, Stopping);
+
+	def(Mounted) {
+		export;
+	} => container {
+		field(name) => text;
+		field(dir) => option => text;
+	};
+
+	def(Collected) {
+		export;
+	} => container {
+		field(removed_chunks) => varu64;
+		field(removed_packs) => varu64;
+		field(rewritten_packs) => varu64;
+		field(freed_bytes) => varu64;
+	};
+
+	def(WorkspaceUsage) {
+		export;
+	} => container {
+		field(name) => text;
+		field(dir) => option => text;
+		field(mount) => option => text;
+		field(inodes) => varu64;
+		field(logical_bytes) => varu64;
+		field(upper_bytes) => varu64;
+		field(pending) => bool;
+	};
+
+	def(LiveMount) {
+		export;
+	} => container {
+		field(name) => text;
+		field(dir) => text;
+		field(mount) => text;
+	};
+
+	def(StoreUsage) {
+		export;
+	} => container {
+		field(chunks) => varu64;
+		field(packs) => varu64;
+		field(pack_bytes) => varu64;
+	};
+
+	def(Written) {
+		export;
+	} => container {
+		field(upper_written_bytes) => varu64;
+		field(upper_write_millis) => varu64;
+		field(log_written_bytes) => varu64;
+		field(pack_written_bytes) => varu64;
+	};
+
+	def(Usage) {
+		export;
+	} => container {
+		field(program) => option => text;
+		field(workspaces) => array(Count: varu64) => WorkspaceUsage;
+		field(store) => StoreUsage;
+		field(since_start) => Written;
+	};
+
+	service(Service) {
+		request(mount, id: 1) {
+			field(name) => text;
+			field(dir) => text;
+		} => Mounted;
+
+		request(fork, id: 2) {
+			field(parent) => text;
+			field(name) => text;
+			field(dir) => option => text;
+		} => Mounted;
+
+		request(unmount, id: 3) {
+			field(name) => text;
+		} => void;
+
+		request(remove, id: 4) {
+			field(name) => text;
+		} => void;
+
+		request(flush, id: 5) {
+			field(name) => option => text;
+		} => bool;
+
+		request(gc, id: 6) {} => Collected;
+
+		request(usage, id: 7) {} => Usage;
+
+		request(stop, id: 8) {} => void;
+
+		request(mounts, id: 9) {} => watch => array(Count: varu64) => LiveMount;
+	};
+};

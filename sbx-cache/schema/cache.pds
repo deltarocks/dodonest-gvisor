@@ -1,0 +1,183 @@
+import("specializer:bytes", u8, u32le, u64le, bool, varu32, varu64, vari64);
+import("specializer:protodef", container, union, array, option, pstring, buffer, map);
+
+output() {
+	repr(rust::default) {
+		codec(bytes) {
+			def(Records);
+			def(Trailer);
+			def(Header);
+			def(Head);
+			def(Tree);
+			def(Op);
+		};
+	};
+};
+
+def(hash) => array(count: 32) => u8;
+
+def(name) => buffer(Count: varu64);
+
+def(bytes) {
+	export;
+} => buffer(Count: varu64);
+
+def(Time) {
+	export;
+	derive(Copy, Eq, PartialOrd, Ord);
+} => container {
+	field(secs) => vari64;
+	field(nanos) => varu32;
+};
+
+def(ChunkRef) {
+	export;
+} => container {
+	field(hash) => hash;
+	field(len) => varu32;
+};
+
+def(Record) {
+	export;
+} => container {
+	field(hash) => hash;
+	field(offset) => varu64;
+	field(stored) => varu32;
+	field(len) => varu32;
+};
+
+def(Records) => array(Count: varu64) => Record;
+
+def(Trailer) => container {
+	field(len) => u64le;
+	field(hash) => hash;
+	field(magic) => array(count: 8) => u8;
+};
+
+def(Header) => container {
+	field(len) => u32le;
+	field(sum) => array(count: 4) => u8;
+};
+
+def(Head) => container {
+	field(boot) => pstring(Count: varu64);
+	field(flushed) => option => array(Count: varu64) => ChunkRef;
+	field(snapshot) => bool;
+	field(log) => varu64;
+};
+
+def(Node) {
+	export;
+} => union(Tag: u8) {
+	variant(inline, match: 0) => bytes;
+
+	variant(object, match: 1) => varu64;
+
+	variant(chunks, match: 2) => array(Count: varu64) => ChunkRef;
+
+	variant(dir, match: 3) => container {
+		field(parent) => varu64;
+		field(children) => map(Count: varu64, Key: name, Value: varu64);
+	};
+
+	variant(symlink, match: 4) => name;
+
+	variant(special, match: 5);
+};
+
+def(Inode) {
+	export;
+} => container {
+	field(ino) => varu64;
+	field(mode) => varu32;
+	field(nlink) => varu32;
+	field(rdev) => varu32;
+	field(size) => varu64;
+	field(atime) => Time;
+	field(mtime) => Time;
+	field(ctime) => Time;
+	field(xattrs) => map(Count: varu64, Key: name, Value: bytes);
+	field(node) => Node;
+};
+
+def(Tree) => container {
+	field(next) => varu64;
+	field(inodes) => array(Count: varu64) => Inode;
+};
+
+def(Op) => union(Tag: u8) {
+	variant(create, match: 0) => container {
+		field(parent) => varu64;
+		field(name) => name;
+		field(ino) => varu64;
+		field(mode) => varu32;
+		field(rdev) => varu32;
+		field(target) => name;
+		field(now) => Time;
+	};
+
+	variant(link, match: 1) => container {
+		field(ino) => varu64;
+		field(parent) => varu64;
+		field(name) => name;
+		field(now) => Time;
+	};
+
+	variant(remove, match: 2) => container {
+		field(parent) => varu64;
+		field(name) => name;
+		field(now) => Time;
+	};
+
+	variant(rename, match: 3) => container {
+		field(parent) => varu64;
+		field(name) => name;
+		field(new_parent) => varu64;
+		field(new_name) => name;
+		field(exchange) => bool;
+		field(now) => Time;
+	};
+
+	variant(attr, match: 4) => container {
+		field(ino) => varu64;
+		field(mode) => option => varu32;
+		field(atime) => option => Time;
+		field(mtime) => option => Time;
+		field(ctime) => Time;
+	};
+
+	variant(write, match: 5) => container {
+		field(ino) => varu64;
+		field(offset) => varu64;
+		field(data) => bytes;
+		field(now) => Time;
+	};
+
+	variant(truncate, match: 6) => container {
+		field(ino) => varu64;
+		field(size) => varu64;
+		field(now) => Time;
+	};
+
+	variant(object, match: 7) => container {
+		field(ino) => varu64;
+		field(id) => varu64;
+	};
+
+	variant(touched, match: 8) => container {
+		field(ino) => varu64;
+	};
+
+	variant(set_xattr, match: 9) => container {
+		field(ino) => varu64;
+		field(name) => name;
+		field(value) => bytes;
+		field(now) => Time;
+	};
+
+	variant(remove_xattr, match: 10) => container {
+		field(ino) => varu64;
+		field(name) => name;
+		field(now) => Time;
+	};
+};

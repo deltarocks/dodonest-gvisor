@@ -42,6 +42,7 @@
               inherit sbx-gvisor sbx-run sbx-egress;
               sbx-guestfs = pkgs.callPackage ./sbx-guestfs/package.nix { };
               sbx-share = pkgs.callPackage ./sbx-share/package.nix { };
+              sbx-cachefs = pkgs.pkgsStatic.callPackage ./sbx-cachefs/package.nix { };
               iron-proxy = pkgs.callPackage ./iron-proxy.nix { };
               passt = pkgs.callPackage ./passt.nix { };
               default = sbx-gvisor;
@@ -50,7 +51,11 @@
               sbx-win-vm = pkgs.callPackage ./vm/windows/package.nix { inherit sbx-run; };
               sbx-guestfs-windows = pkgs.pkgsCross.mingwW64.callPackage ./sbx-guestfs/package.nix { };
             };
-          checks = lib.optionalAttrs (system == "x86_64-linux") {
+          checks = {
+            sbx-cache = pkgs.callPackage ./sbx-cache/package.nix { };
+          }
+          // lib.optionalAttrs (system == "x86_64-linux") {
+            sbx-cachefs-kill = pkgs.callPackage ./sbx-cachefs/tests/kill.nix { inherit (config.packages) sbx-cachefs; };
             sbx-win-vm-copy = pkgs.runCommand "sbx-win-vm-copy" { nativeBuildInputs = [ pkgs.util-linux pkgs.qemu_kvm ]; } ''
               ${pkgs.bash}/bin/bash ${./vm/windows/tests/copy.sh} ${config.packages.sbx-win-vm}/bin/sbx-win-vm
               touch $out
