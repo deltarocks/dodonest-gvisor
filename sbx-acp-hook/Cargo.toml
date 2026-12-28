@@ -1,0 +1,28 @@
+[package]
+name = "sbx-acp-hook"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bifrostlink = "0.6.9"
+bifrostlink-noise = "0.1.1"
+bifrostlink-ports = "0.4.9"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[build-dependencies]
+pds2-build = "0.1.2"
+pds2-specializer-bifrostlink = "0.3.6"
+pds2-specializer-bytes = "0.3.6"
+pds2-specializer-protodef = "0.3.6"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+
+[profile.release]
+lto = true
+strip = true

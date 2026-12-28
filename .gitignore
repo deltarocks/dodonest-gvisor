@@ -7,4 +7,5 @@
 /sbx-cachefs/target
 /sbx-guestfs/target
 /sbx-share/target
+/sbx-acp-hook/target
 /vendor/smb-server/target

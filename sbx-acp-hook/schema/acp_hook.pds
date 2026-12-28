@@ -1,0 +1,30 @@
+import("specializer:bytes", varu64);
+import("specializer:protodef", container, pstring, buffer);
+import("specializer:bifrostlink", pipe);
+
+def(text) {
+	export;
+} => pstring(Count: varu64);
+
+def(blob) {
+	export;
+} => buffer(Count: varu64);
+
+namespace(acp_hook) {
+	@display("{message}")
+	error(Failed) {
+		field(message) => text;
+	};
+
+	throws(Failed);
+
+	service(Hook) {
+		request(invoke, id: 1, cancel: true) {
+			field(payload) => blob;
+		} => blob;
+	};
+
+	service(Relay) {
+		request(open, id: 1) {} => pipe;
+	};
+};
