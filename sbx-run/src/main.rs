@@ -1,8 +1,15 @@
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
+use std::io::IsTerminal;
+use std::io::Seek;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::IntoRawFd;
 use std::os::fd::OwnedFd;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -19,6 +26,7 @@ use anyhow::bail;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use rustix::fs::MemfdFlags;
 use rustix::io::retry_on_intr;
 use rustix::mount::MountFlags;
 use rustix::mount::MountPropagationFlags;
@@ -60,6 +68,7 @@ enum Mode {
         command: Vec<OsString>,
     },
     Unshare(UnshareArgs),
+    Exec(ExecArgs),
 }
 
 #[derive(Args)]
@@ -82,6 +91,22 @@ struct UnshareArgs {
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
 }
+
+#[derive(Args)]
+struct ExecArgs {
+    #[arg(long)]
+    members: OsString,
+    #[arg(long)]
+    env: Vec<OsString>,
+    #[arg(long)]
+    client_args: usize,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
+const PASSED_NAMES: &str = "IN3PRE3_SANDBOX_ENV";
+const SPEC_FD: RawFd = 9;
+const INVALID_NAME: u8 = 125;
 
 const FORWARDED: [Signal; 3] = [Signal::TERM, Signal::INT, Signal::HUP];
 
@@ -341,6 +366,125 @@ fn unshare(args: UnshareArgs) -> Result<ExitCode> {
     })
 }
 
+fn is_variable_name(name: &[u8]) -> bool {
+    matches!(name.first(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn passed_names(names: &OsStr) -> Result<Vec<&[u8]>, &OsStr> {
+    names
+        .as_bytes()
+        .split(|byte| matches!(byte, b' ' | b'\t' | b'\n'))
+        .filter(|name| !name.is_empty())
+        .map(|name| match is_variable_name(name) {
+            true => Ok(name),
+            false => Err(OsStr::from_bytes(name)),
+        })
+        .collect()
+}
+
+fn passed_env(
+    names: &[&[u8]],
+    environ: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<OsString> {
+    environ
+        .filter(|(name, _)| names.contains(&name.as_bytes()))
+        .map(|(mut entry, value)| {
+            entry.push("=");
+            entry.push(value);
+            entry
+        })
+        .collect()
+}
+
+fn push_json_string(out: &mut Vec<u8>, value: &OsStr) {
+    out.push(b'"');
+    for &byte in value.as_bytes() {
+        match byte {
+            b'"' | b'\\' => out.extend([b'\\', byte]),
+            0..0x20 => out.extend(format!("\\u{byte:04x}").bytes()),
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+}
+
+fn push_json_strings<'a>(out: &mut Vec<u8>, values: impl Iterator<Item = &'a OsString>) {
+    out.push(b'[');
+    for (at, value) in values.enumerate() {
+        if at > 0 {
+            out.push(b',');
+        }
+        push_json_string(out, value);
+    }
+    out.push(b']');
+}
+
+fn process_spec(
+    terminal: bool,
+    args: &[OsString],
+    env: &[OsString],
+    passed: &[OsString],
+    members: &OsStr,
+) -> Vec<u8> {
+    let mut spec = format!("{{\"terminal\":{terminal},\"args\":").into_bytes();
+    push_json_strings(&mut spec, args.iter());
+    spec.extend(b",\"env\":");
+    push_json_strings(&mut spec, env.iter().chain(passed));
+    spec.push(b',');
+    spec.extend(members.as_bytes());
+    spec.push(b'}');
+    spec
+}
+
+fn hand_over(spec: &[u8]) -> Result<()> {
+    let file = rustix::fs::memfd_create(c"sbx-exec-spec", MemfdFlags::empty())
+        .context("creating the process spec")?;
+    let mut file = File::from(file);
+    file.write_all(spec).context("writing the process spec")?;
+    file.rewind().context("rewinding the process spec")?;
+    let fd = file.into_raw_fd();
+    if fd != SPEC_FD {
+        if unsafe { libc::dup2(fd, SPEC_FD) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("passing the process spec");
+        }
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    Ok(())
+}
+
+fn exec_process(args: ExecArgs) -> Result<ExitCode> {
+    if args.client_args == 0 || args.client_args > args.command.len() {
+        bail!(
+            "--client-args {} does not fit the command",
+            args.client_args
+        );
+    }
+    let (client, command) = args.command.split_at(args.client_args);
+    let names = std::env::var_os(PASSED_NAMES).unwrap_or_default();
+    let names = match passed_names(&names) {
+        Ok(names) => names,
+        Err(name) => {
+            eprintln!("sbx-run: {} is not a variable name", name.to_string_lossy());
+            return Ok(ExitCode::from(INVALID_NAME));
+        }
+    };
+    hand_over(&process_spec(
+        std::io::stdin().is_terminal(),
+        command,
+        &args.env,
+        &passed_env(&names, std::env::vars_os()),
+        &args.members,
+    ))?;
+    let error = Command::new(&client[0])
+        .args(&client[1..])
+        .env_clear()
+        .exec();
+    Err(anyhow::Error::new(error).context(format!("executing {}", client[0].to_string_lossy())))
+}
+
 fn main() -> ExitCode {
     let result = match Cli::parse().mode {
         Mode::Run {
@@ -356,6 +500,7 @@ fn main() -> ExitCode {
             command,
         } => enter(target, user, net, pid, &command),
         Mode::Unshare(args) => unshare(args),
+        Mode::Exec(args) => exec_process(args),
     };
     match result {
         Ok(code) => code,
