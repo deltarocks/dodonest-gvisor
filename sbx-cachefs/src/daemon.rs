@@ -1,13 +1,14 @@
 use std::{
 	collections::{BTreeMap, HashMap},
-	env,
-	fs::{self, File},
+	fs::{self, File, Permissions},
 	io,
+	os::unix::fs::PermissionsExt,
 	path::{Path, PathBuf},
 	process,
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicU64, Ordering},
+		mpsc,
 	},
 	thread,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -17,7 +18,7 @@ use fuser::{BackgroundSession, Config, MountOption};
 use goodlog_progress::SpanExt;
 use rustix::{
 	event::{PollFd, PollFlags, poll},
-	fs::{AtFlags, CWD, StatxFlags, statx},
+	fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx},
 	io::Errno,
 	process::{Resource, Rlimit, getrlimit, setrlimit},
 };
@@ -43,13 +44,16 @@ const LOW_DISK: u64 = 20 << 30;
 const LOW_LIMIT: u64 = 256 << 20;
 const RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
-const HANDOVER: Duration = Duration::from_secs(10);
+const HANDOVER: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(20);
+const OWNER_WRITE: u32 = 0o200;
 const BUSY: Duration = Duration::from_secs(2);
 
 pub struct Options {
 	pub upper_limit: u64,
 	pub idle: Duration,
 	pub threads: usize,
+	pub attached: bool,
 }
 
 struct Mount {
@@ -90,6 +94,55 @@ fn fusermount(args: &[&str], dir: &Path) -> Result<()> {
 fn device(dir: &Path) -> io::Result<(u32, u32)> {
 	let found = statx(CWD, dir, AtFlags::STATX_DONT_SYNC, StatxFlags::empty())?;
 	Ok((found.stx_dev_major, found.stx_dev_minor))
+}
+
+fn is_mounted(dir: &Path) -> io::Result<bool> {
+	let found = statx(CWD, dir, AtFlags::STATX_DONT_SYNC, StatxFlags::empty())?;
+	Ok(found.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+fn set_writable(dir: &File, writable: bool) -> io::Result<()> {
+	let mode = dir.metadata()?.permissions().mode();
+	let mode = if writable {
+		mode | OWNER_WRITE
+	} else {
+		mode & !OWNER_WRITE
+	};
+	dir.set_permissions(Permissions::from_mode(mode))
+}
+
+fn give_back(dir: &Path) {
+	let given = match is_mounted(dir) {
+		Ok(true) => Ok(()),
+		Ok(false) => File::open(dir).and_then(|dir| set_writable(&dir, true)),
+		Err(e) => Err(e),
+	};
+	match given {
+		Err(e) if e.kind() != io::ErrorKind::NotFound => {
+			warn!("{} may still be read-only: {e}", dir.display());
+		}
+		_ => {}
+	}
+}
+
+fn clear_dead(dir: &Path) -> Result<()> {
+	let served = rustix::fs::statfs(dir);
+	if matches!(served, Err(Errno::NOTCONN | Errno::CONNABORTED)) {
+		fusermount(&["-u", "-z"], dir)?;
+	}
+	Ok(())
+}
+
+fn made(dir: &Path) -> Result<PathBuf> {
+	if !dir.is_absolute() {
+		return Err(Error::NotAbsolute(dir.to_owned()));
+	}
+	clear_dead(dir)?;
+	let made = fs::create_dir_all(dir).and_then(|()| dir.canonicalize());
+	made.map_err(|error| Error::Create {
+		dir: dir.to_owned(),
+		error,
+	})
 }
 
 impl Mount {
@@ -139,9 +192,6 @@ impl Daemon {
 	}
 
 	fn mountpoint(&self, mounts: &BTreeMap<String, Mount>, dir: &Path) -> Result<()> {
-		if !dir.is_absolute() {
-			return Err(Error::NotAbsolute(dir.to_owned()));
-		}
 		if dir.starts_with(&self.state) || self.state.starts_with(dir) {
 			return Err(Error::Overlaps(dir.to_owned()));
 		}
@@ -151,10 +201,15 @@ impl Daemon {
 				dir: m.dir.clone(),
 			});
 		}
-		let entries = fs::read_dir(dir).map_err(|error| Error::Read {
+		clear_dead(dir)?;
+		let failed = |error| Error::Read {
 			dir: dir.to_owned(),
 			error,
-		})?;
+		};
+		if is_mounted(dir).map_err(failed)? {
+			return Err(Error::Occupied(dir.to_owned()));
+		}
+		let entries = fs::read_dir(dir).map_err(failed)?;
 		if entries.into_iter().next().is_some() {
 			return Err(Error::NotEmpty(dir.to_owned()));
 		}
@@ -181,6 +236,19 @@ impl Daemon {
 			}
 		}
 		self.mountpoint(&mounts, dir)?;
+		let mounted = self.attach(&mut mounts, name, dir);
+		if mounted.is_err() {
+			give_back(dir);
+		}
+		mounted
+	}
+
+	fn attach(
+		&self,
+		mounts: &mut BTreeMap<String, Mount>,
+		name: &str,
+		dir: &Path,
+	) -> Result<Mounted> {
 		let space = self.cache.workspace(name)?;
 		let writers = Arc::new(Writers::default());
 		let filesystem = CacheFs::new(space, writers.clone(), self.state.clone());
@@ -197,6 +265,8 @@ impl Daemon {
 			dir: dir.to_owned(),
 			error,
 		};
+		let under = File::open(dir).map_err(failed)?;
+		set_writable(&under, true).map_err(failed)?;
 		let session = fuser::spawn_mount(filesystem, dir, &config).map_err(failed)?;
 		let device = device(dir).map_err(failed)?;
 		let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -208,7 +278,8 @@ impl Daemon {
 			session,
 		};
 		mounts.insert(name.to_owned(), mounted);
-		if let Err(e) = self.record(&mounts) {
+		let kept = set_writable(&under, false).map_err(Error::from);
+		if let Err(e) = kept.and_then(|()| self.record(mounts)) {
 			fusermount(&["-u", "-z"], dir)?;
 			if let Some(mounted) = mounts.remove(name) {
 				end(mounted);
@@ -244,6 +315,7 @@ impl Daemon {
 			warn!("the list of mounts was not updated: {e}");
 		}
 		drop(mounts);
+		give_back(&mounted.dir);
 		end(mounted);
 		Ok(())
 	}
@@ -290,9 +362,11 @@ impl Daemon {
 	}
 
 	fn try_fork(self: &Arc<Self>, parent: &str, name: &str, dir: Option<&Path>) -> Result<Mounted> {
-		if let Some(dir) = dir {
+		let dir = dir.map(made).transpose()?;
+		if let Some(dir) = &dir {
 			self.mountpoint(&self.mounts.lock().unwrap(), dir)?;
 		}
+		let dir = dir.as_deref();
 		self.write_back(parent)?;
 		self.cache.fork(parent, name)?;
 		info!("forked");
@@ -327,6 +401,7 @@ impl Daemon {
 	}
 
 	pub fn create_and_mount(&self, name: &str, dir: &Path) -> Result<Mounted> {
+		let dir = &made(dir)?;
 		let created = match self.cache.create(name) {
 			Ok(_) => true,
 			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
@@ -361,15 +436,6 @@ impl Daemon {
 			return Err(Error::Flush(FailedFlushes(failed)));
 		}
 		Ok(flushed)
-	}
-
-	pub fn release_and_stop(&self) -> Result<()> {
-		self.stopping.store(true, Ordering::SeqCst);
-		let released = self.release();
-		if released.is_err() {
-			self.stopping.store(false, Ordering::SeqCst);
-		}
-		released
 	}
 
 	pub fn collect(&self) -> Result<Collected> {
@@ -413,7 +479,7 @@ impl Daemon {
 			.collect();
 		let s = self.cache.usage();
 		Usage {
-			program: env::current_exe().ok().map(|p| text(&p)),
+			pid: process::id().into(),
 			workspaces,
 			store: StoreUsage {
 				chunks: s.chunks as u64,
@@ -462,38 +528,6 @@ impl Daemon {
 				}
 			}
 		}
-	}
-
-	fn release(&self) -> Result<()> {
-		let mut mounts = self.mounts.lock().unwrap();
-		let mut released = Vec::new();
-		let mut failed = None;
-		for (name, m) in mounts.iter().filter(|(_, m)| m.is_live()) {
-			match fusermount(&["-u"], &m.dir) {
-				Ok(()) => released.push(name.clone()),
-				Err(e) => {
-					failed = Some(Error::InUse {
-						name: name.clone(),
-						error: Box::new(e),
-					});
-					break;
-				}
-			}
-		}
-		let Some(failed) = failed else {
-			return Ok(());
-		};
-		let released: Vec<_> = released
-			.into_iter()
-			.filter_map(|name| mounts.remove(&name).map(|m| (name, m)))
-			.collect();
-		drop(mounts);
-		for (name, m) in released {
-			let dir = m.dir.clone();
-			end(m);
-			self.mount(&name, &dir)?;
-		}
-		Err(failed)
 	}
 
 	fn low(&self) -> bool {
@@ -589,12 +623,6 @@ fn remount(daemon: &Daemon) -> Result<()> {
 		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
 		Err(e) => return Err(e.into()),
 	};
-	for dir in dirs.values() {
-		let served = rustix::fs::statfs(dir);
-		if matches!(served, Err(Errno::NOTCONN | Errno::CONNABORTED)) {
-			fusermount(&["-u", "-z"], dir)?;
-		}
-	}
 	for (name, dir) in dirs {
 		if let Err(e) = daemon.mount(&name, &dir) {
 			error!(name, "mount failed: {e}");
@@ -614,13 +642,23 @@ pub fn run(state: &Path, options: Options) -> Result<()> {
 	)
 	.map_err(io::Error::from)?;
 	fs::create_dir_all(state)?;
-	fs::set_permissions(state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+	fs::set_permissions(state, Permissions::from_mode(0o700))?;
 	let state = state.canonicalize()?;
+	let (stop, stopped) = mpsc::channel();
+	if options.attached {
+		let stop = stop.clone();
+		thread::spawn(move || {
+			let _ = io::copy(&mut io::stdin(), &mut io::sink());
+			let _ = stop.send("the program that started this daemon is gone");
+		});
+	}
 	let started = Instant::now();
 	let opened = loop {
 		match Cache::open(&state) {
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock && started.elapsed() < HANDOVER => {
-				thread::sleep(HANDOVER / 500);
+				if stopped.recv_timeout(POLL).is_ok() {
+					return Ok(());
+				}
 			}
 			opened => break opened,
 		}
@@ -663,11 +701,20 @@ pub fn run(state: &Path, options: Options) -> Result<()> {
 	thread::spawn(move || this.watch_mounts(&table));
 	let this = daemon.clone();
 	thread::spawn(move || runtime.block_on(server::serve(this, listener)));
-	signals.forever().next();
+	thread::spawn(move || {
+		signals.forever().next();
+		let _ = stop.send("asked by a signal");
+	});
+	if let Ok(reason) = stopped.recv() {
+		info!("stopping: {reason}");
+	}
 	daemon.stopping.store(true, Ordering::SeqCst);
-	let stopped = daemon.stop();
-	if let Err(e) = &stopped {
+	if let Err(e) = fs::remove_file(&socket) {
+		warn!("the socket stays: {e}");
+	}
+	let done = daemon.stop();
+	if let Err(e) = &done {
 		error!("{e}");
 	}
-	process::exit(stopped.is_err().into());
+	process::exit(done.is_err().into());
 }

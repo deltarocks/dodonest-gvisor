@@ -87,6 +87,4 @@ pub enum Command {
 	Gc,
 	/// Sizes of the workspaces and of the store
 	Usage,
-	/// Stop the daemon, unless a mount is in use; the next one mounts the same workspaces
-	Stop,
 }

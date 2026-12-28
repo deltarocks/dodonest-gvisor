@@ -99,14 +99,25 @@ impl Drop for Host {
 	}
 }
 
-#[allow(clippy::zombie_processes)]
+fn is_mounted(dir: &Path) -> bool {
+	let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+	mounts.contains(dir.to_str().unwrap())
+}
+
 fn start(dir: &Path) -> Child {
+	launch(dir, &[])
+}
+
+#[allow(clippy::zombie_processes)]
+fn launch(dir: &Path, args: &[&str]) -> Child {
 	let state = dir.join("state");
 	let _ = fs::remove_file(state.join("socket"));
 	let daemon = Command::new(env!("CARGO_BIN_EXE_sbx-cachefs"))
 		.arg("--state")
 		.arg(&state)
 		.args(["daemon", "--idle", "1"])
+		.args(args)
+		.stdin(Stdio::piped())
 		.spawn()
 		.unwrap();
 	for _ in 0..500 {
@@ -568,41 +579,105 @@ fn a_fork_can_be_mounted_later_with_what_the_parent_had() {
 
 #[test]
 #[ignore = "mounts with /dev/fuse and fusermount3"]
-fn stop_waits_for_no_one_but_refuses_while_a_mount_is_in_use() {
-	let mut host = Host::new();
-	let (a, b) = (host.mount("a"), host.mount("b"));
-	fs::write(a.join("f"), "a").unwrap();
-	let held = File::create(b.join("f")).unwrap();
-	let mut stop = host.command(&["stop"]);
-	assert!(!stop.stderr(Stdio::null()).status().unwrap().success());
-	assert_eq!(fs::read_to_string(a.join("f")).unwrap(), "a");
-	(&held).write_all(b"b").unwrap();
-	drop(held);
-	host.call(&["stop"]);
-	assert!(host.daemon.wait().unwrap().success());
-	assert!(fs::read_dir(&a).unwrap().next().is_none());
-	host.restart();
-	assert_eq!(fs::read_to_string(a.join("f")).unwrap(), "a");
-	assert_eq!(fs::read_to_string(b.join("f")).unwrap(), "b");
-	assert!(
-		host.answer(&["usage"])
-			.contains(env!("CARGO_BIN_EXE_sbx-cachefs"))
-	);
-	assert!(host.stop());
-}
-
-#[test]
-#[ignore = "mounts with /dev/fuse and fusermount3"]
 fn the_next_daemon_takes_over_from_a_stopping_one_with_unflushed_data() {
 	let mut host = Host::new();
 	let dir = host.mount("w");
 	let data = noise(20_000_000);
 	fs::write(dir.join("f"), &data).unwrap();
-	host.call(&["stop"]);
-	let started = std::time::Instant::now();
+	kill_process(Pid::from_child(&host.daemon), Signal::TERM).unwrap();
 	let mut old = std::mem::replace(&mut host.daemon, start(host.dir.path()));
 	assert!(old.wait().unwrap().success());
-	assert!(started.elapsed() < Duration::from_secs(3));
 	assert!(fs::read(dir.join("f")).unwrap() == data);
 	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn an_attached_daemon_ends_with_its_starter_even_while_files_are_in_use() {
+	let mut host = Host::new();
+	assert!(host.stop());
+	host.daemon = launch(host.dir.path(), &["--attached"]);
+	let (a, b) = (host.mount("a"), host.mount("b"));
+	let data = noise(5_000_000);
+	fs::write(a.join("f"), &data).unwrap();
+	let mut held = File::create(b.join("f")).unwrap();
+	held.write_all(b"b").unwrap();
+	thread::sleep(Duration::from_millis(300));
+	assert!(host.daemon.try_wait().unwrap().is_none());
+	drop(host.daemon.stdin.take());
+	assert!(host.daemon.wait().unwrap().success());
+	assert!(!host.dir.path().join("state/socket").exists());
+	assert!(!is_mounted(&a) && !is_mounted(&b));
+	assert!(held.write_all(b"lost").is_err());
+	host.restart();
+	assert!(!host.answer(&["usage"]).contains("\"pending\": true"));
+	assert!(fs::read(a.join("f")).unwrap() == data);
+	assert_eq!(fs::read_to_string(b.join("f")).unwrap(), "b");
+	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn nothing_can_be_written_under_a_mount_until_it_is_given_up() {
+	let mut host = Host::new();
+	let dir = host.dir.path().join("w");
+	fs::create_dir(&dir).unwrap();
+	fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
+	let mode = || dir.metadata().unwrap().mode() & 0o7777;
+	let refused = || {
+		let made = File::create(dir.join("stray"));
+		made.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+	};
+	host.mount("w");
+	fs::write(dir.join("f"), "kept").unwrap();
+	assert!(host.stop());
+	assert!(refused());
+	host.restart();
+	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "kept");
+	host.crash();
+	let left = Command::new("fusermount3").arg("-u").arg(&dir).status();
+	assert!(left.unwrap().success());
+	assert!(refused());
+	host.restart();
+	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "kept");
+	host.call(&["unmount", "w"]);
+	assert_eq!(mode(), 0o775);
+	host.mount("w");
+	host.call(&["remove", "w"]);
+	assert_eq!(mode(), 0o775);
+	host.mount("w");
+	assert!(host.stop());
+	fs::remove_dir(&dir).unwrap();
+	host.restart();
+	host.call(&["remove", "w"]);
+	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn a_mount_of_another_daemon_is_left_alone_until_it_is_dead() {
+	let (mut one, mut other) = (Host::new(), Host::new());
+	let dir = one.mount("w");
+	let at = dir.to_str().unwrap();
+	for args in [&["mount", "w", at][..], &["fork", "base", "w", at]] {
+		other.call(&[
+			"mount",
+			"base",
+			other.dir.path().join("base").to_str().unwrap(),
+		]);
+		let out = other.command(args).stderr(Stdio::piped()).output().unwrap();
+		assert!(!out.status.success());
+		let said = String::from_utf8(out.stderr).unwrap();
+		assert!(said.contains("a mount already"), "{said}");
+		other.call(&["unmount", "base"]);
+	}
+	fs::write(dir.join("f"), "one").unwrap();
+	one.crash();
+	assert!(fs::read_dir(&dir).is_err());
+	other.call(&["mount", "w", at]);
+	assert!(fs::read_dir(&dir).unwrap().next().is_none());
+	other.call(&["unmount", "w"]);
+	one.restart();
+	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "one");
+	assert!(one.stop() && other.stop());
 }

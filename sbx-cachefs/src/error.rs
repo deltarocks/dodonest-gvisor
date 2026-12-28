@@ -22,14 +22,16 @@ pub enum Error {
 	NotMounted(String),
 	#[error("{} is not empty", .0.display())]
 	NotEmpty(PathBuf),
+	#[error("{} is a mount already, perhaps of another office", .0.display())]
+	Occupied(PathBuf),
+	#[error("creating {}: {error}", .dir.display())]
+	Create { dir: PathBuf, error: io::Error },
 	#[error("reading {}: {error}", .dir.display())]
 	Read { dir: PathBuf, error: io::Error },
 	#[error("mounting on {}: {error}", .dir.display())]
 	Mount { dir: PathBuf, error: io::Error },
 	#[error("keeping the list of mounts: {0}")]
 	Record(Box<Error>),
-	#[error("{name} is in use: {error}")]
-	InUse { name: String, error: Box<Error> },
 	#[error("the daemon is stopping")]
 	Stopping,
 	#[error("{0}")]

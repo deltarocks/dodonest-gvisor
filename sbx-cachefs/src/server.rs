@@ -1,4 +1,4 @@
-use std::{path::Path, process, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 use bifrostlink::{
 	AddLinkError, Reachability, Rpc, Rtt, Stream,
@@ -8,24 +8,19 @@ use bifrostlink_ports::unix_socket::from_socket;
 use tokio::{
 	net::{UnixListener, UnixStream},
 	task::spawn_blocking,
-	time::timeout,
 };
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::{
 	daemon::Daemon,
 	error,
 	protocol::{
 		Address, Collected, Error, Failed, Link, LiveMount, Mounted, Usage, service::Server,
-		unreachable,
 	},
 };
 
-const LAST_ANSWER: Duration = Duration::from_secs(1);
-
 struct Service {
 	daemon: Arc<Daemon>,
-	rpc: Rpc<Link>,
 }
 
 impl Service {
@@ -110,17 +105,6 @@ impl Server<Link> for Service {
 		});
 		Ok(stream)
 	}
-
-	async fn stop(&self, from: Address) -> Result<(), Error> {
-		self.change(|d| d.release_and_stop()).await?;
-		let left = unreachable(self.rpc.reachability(), from);
-		tokio::spawn(async move {
-			let _ = timeout(LAST_ANSWER, left).await;
-			info!("stopped");
-			process::exit(0);
-		});
-		Ok(())
-	}
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -143,11 +127,7 @@ async fn accept(rpc: Rpc<Link>, stream: UnixStream, id: u64) -> Result<(), Accep
 
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
 	let rpc = Rpc::<Link>::new(Address::Daemon);
-	Service {
-		daemon,
-		rpc: rpc.clone(),
-	}
-	.register_endpoints(&rpc);
+	Service { daemon }.register_endpoints(&rpc);
 
 	let mut events = rpc.reachability();
 	let all = rpc.clone();

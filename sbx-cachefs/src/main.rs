@@ -48,6 +48,10 @@ enum Action {
 		/// Threads per mount
 		#[arg(long, default_value_t = 8)]
 		threads: usize,
+		/// Stop as on SIGTERM when standard input closes, so that the daemon ends with the program
+		/// that started it
+		#[arg(long)]
+		attached: bool,
 		#[command(flatten)]
 		log: LogOpts,
 	},
@@ -95,6 +99,7 @@ fn run() -> Result<(), Error> {
 			upper_limit,
 			idle,
 			threads,
+			attached,
 			log,
 		} => {
 			setup_logging(&log).map_err(|e| Error::Logging(format!("{e:#}")))?;
@@ -104,6 +109,7 @@ fn run() -> Result<(), Error> {
 					upper_limit: upper_limit * 1024 * 1024,
 					idle: Duration::from_secs(idle),
 					threads,
+					attached,
 				},
 			)?)
 		}

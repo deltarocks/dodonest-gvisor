@@ -78,7 +78,7 @@ namespace(cachefs) {
 	def(Usage) {
 		export;
 	} => container {
-		field(program) => option => text;
+		field(pid) => varu64;
 		field(workspaces) => array(Count: varu64) => WorkspaceUsage;
 		field(store) => StoreUsage;
 		field(since_start) => Written;
@@ -111,8 +111,6 @@ namespace(cachefs) {
 		request(gc, id: 6) {} => Collected;
 
 		request(usage, id: 7) {} => Usage;
-
-		request(stop, id: 8) {} => void;
 
 		request(mounts, id: 9) {} => watch => array(Count: varu64) => LiveMount;
 	};

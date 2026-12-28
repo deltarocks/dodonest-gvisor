@@ -1,7 +1,6 @@
 use std::{
-	fs::create_dir_all,
 	io,
-	path::{Path, PathBuf},
+	path::{Path, PathBuf, absolute},
 };
 
 use bifrostlink::{
@@ -19,8 +18,8 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-	#[error("creating {}: {error}", .dir.display())]
-	Create { dir: PathBuf, error: io::Error },
+	#[error("{}: {error}", .dir.display())]
+	Path { dir: PathBuf, error: io::Error },
 	#[error("{} is not UTF-8", .0.display())]
 	NotUtf8(PathBuf),
 	#[error("connecting to the daemon, which has to run first: {0}")]
@@ -38,8 +37,7 @@ pub enum Error {
 }
 
 fn mountpoint(dir: PathBuf) -> Result<String, Error> {
-	let made = create_dir_all(&dir).and_then(|()| dir.canonicalize());
-	let dir = made.map_err(|error| Error::Create { dir, error })?;
+	let dir = absolute(&dir).map_err(|error| Error::Path { dir, error })?;
 	dir.into_os_string()
 		.into_string()
 		.map_err(|dir| Error::NotUtf8(dir.into()))
@@ -66,7 +64,7 @@ fn usage(u: Usage) -> Value {
 		})
 		.collect();
 	json!({
-		"program": u.program,
+		"pid": u.pid,
 		"workspaces": workspaces,
 		"store": {
 			"chunks": u.store.chunks,
@@ -108,10 +106,6 @@ async fn call(client: &Client<Link>, command: Command) -> Result<Value, Error> {
 			})
 		}
 		Command::Usage => usage(client.usage().await?),
-		Command::Stop => {
-			client.stop().await?;
-			Value::Null
-		}
 	})
 }
 
