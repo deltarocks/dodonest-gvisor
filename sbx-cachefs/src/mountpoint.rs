@@ -28,9 +28,12 @@ use crate::{
 
 pub const COMMAND: &str = "swap";
 
+const MARKER: &str = ".sbx-cachefs";
 const NEXT: &str = "next";
 const DONE: [u8; 1] = *b"+";
 const NOT_EMPTY: [u8; 1] = *b"-";
+const NOTE: &str = "The contents of this directory are in a cache of sbx-cachefs, which is not \
+mounted now. Nothing can be written here until it is mounted again, or given up.\n";
 const OWNER_WRITE: u32 = 0o200;
 const LOCKED: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(5);
@@ -38,6 +41,10 @@ const POLL: Duration = Duration::from_millis(5);
 pub fn is_mounted(dir: &Path) -> io::Result<bool> {
 	let found = statx(CWD, dir, AtFlags::STATX_DONT_SYNC, StatxFlags::empty())?;
 	Ok(found.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+pub fn is_marked(dir: &Path) -> bool {
+	dir.join(MARKER).symlink_metadata().is_ok()
 }
 
 fn set_writable(dir: &File, writable: bool) -> io::Result<()> {
@@ -54,7 +61,11 @@ fn unlock(dir: &Path) -> io::Result<()> {
 	if is_mounted(dir)? {
 		return Ok(());
 	}
-	set_writable(&File::open(dir)?, true)
+	set_writable(&File::open(dir)?, true)?;
+	match fs::remove_file(dir.join(MARKER)) {
+		Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+		_ => Ok(()),
+	}
 }
 
 pub fn give_back(dir: &Path) {
@@ -83,8 +94,20 @@ pub fn check_free(dir: &Path) -> Result<()> {
 	if is_mounted(dir).map_err(failed)? {
 		return Err(Error::Occupied(dir.to_owned()));
 	}
-	if fs::read_dir(dir).map_err(failed)?.next().is_some() {
-		return Err(Error::NotEmpty(dir.to_owned()));
+	for entry in fs::read_dir(dir).map_err(failed)? {
+		if entry.map_err(failed)?.file_name() != MARKER {
+			return Err(Error::NotEmpty(dir.to_owned()));
+		}
+	}
+	Ok(())
+}
+
+fn remove_unused(dir: &Path) -> Result<()> {
+	if is_marked(dir) {
+		unlock(dir)?;
+		fs::remove_dir_all(dir)?;
+	} else {
+		fs::remove_dir(dir)?;
 	}
 	Ok(())
 }
@@ -97,8 +120,8 @@ fn remove_stage(stage: &Path) -> Result<()> {
 		Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
 		_ => {}
 	}
-	match fs::remove_dir(&next) {
-		Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+	match remove_unused(&next) {
+		Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
 		removed => removed?,
 	}
 	Ok(fs::remove_dir_all(stage)?)
@@ -149,6 +172,7 @@ fn staged(stage: &Path, mode: u32) -> io::Result<File> {
 	fs::create_dir(&next)?;
 	let under = File::open(&next)?;
 	under.set_permissions(Permissions::from_mode(mode | 0o700))?;
+	fs::write(next.join(MARKER), NOTE)?;
 	Ok(under)
 }
 
@@ -251,6 +275,20 @@ impl Drop for Swapper {
 	}
 }
 
+fn retire(dir: &Path) -> io::Result<()> {
+	let mut marked = false;
+	for entry in fs::read_dir(dir)? {
+		if entry?.file_name() != MARKER {
+			return Err(io::ErrorKind::DirectoryNotEmpty.into());
+		}
+		marked = true;
+	}
+	if marked {
+		fs::remove_file(dir.join(MARKER))?;
+	}
+	fs::remove_dir(dir)
+}
+
 /// The kernel refuses to rename a mountpoint only in a mount namespace that has the mount:
 /// https://git.kernel.org/torvalds/c/8ed936b5671bfb33d89bc60bdcc7cf0470ba52fe
 pub fn run(one: &Path, other: &Path) -> io::Result<()> {
@@ -270,7 +308,7 @@ pub fn run(one: &Path, other: &Path) -> io::Result<()> {
 	for asked in io::stdin().lock().bytes() {
 		asked?;
 		renameat_with(CWD, one, CWD, other, RenameFlags::EXCHANGE)?;
-		let answer = match fs::remove_dir(one) {
+		let answer = match retire(one) {
 			Ok(()) => DONE,
 			Err(e) => {
 				renameat_with(CWD, one, CWD, other, RenameFlags::EXCHANGE)?;

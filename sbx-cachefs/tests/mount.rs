@@ -1,7 +1,10 @@
 use std::{
 	fs::{self, File, FileTimes, Permissions, TryLockError},
 	io::{self, Read, Seek, SeekFrom, Write},
-	os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
+	os::unix::{
+		fs::{FileExt, MetadataExt, PermissionsExt, symlink},
+		process::CommandExt,
+	},
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,7 +15,9 @@ use std::{
 use memmap2::MmapMut;
 use rustix::{
 	fs::{CWD, FlockOperation, RenameFlags, fcntl_lock, renameat_with},
+	mount::{MountPropagationFlags, mount_change},
 	process::{Pid, Signal, kill_process},
+	thread::{UnshareFlags, unshare_unsafe},
 };
 use tempfile::TempDir;
 
@@ -651,7 +656,9 @@ fn nothing_can_be_written_under_a_mount_until_it_is_given_up() {
 	assert_eq!(mode(), 0o775);
 	host.mount("w");
 	assert!(host.stop());
-	fs::remove_dir(&dir).unwrap();
+	assert!(fs::remove_dir_all(&dir).is_err());
+	fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+	fs::remove_dir_all(&dir).unwrap();
 	host.restart();
 	host.call(&["remove", "w"]);
 	assert!(host.stop());
@@ -697,7 +704,7 @@ impl Drop for Raised<'_> {
 fn left_in(dir: &Path) -> Vec<String> {
 	let entries = fs::read_dir(dir).unwrap();
 	let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
-	names.collect()
+	names.filter(|name| name != ".sbx-cachefs").collect()
 }
 
 #[test]
@@ -830,6 +837,10 @@ fn a_read_only_directory_with_files_in_it_is_given_back() {
 	};
 	assert!(host.stop());
 	spoil(&a);
+	fs::remove_file(a.join(".sbx-cachefs")).unwrap_err();
+	fs::set_permissions(&a, Permissions::from_mode(0o755)).unwrap();
+	fs::remove_file(a.join(".sbx-cachefs")).unwrap();
+	fs::set_permissions(&a, Permissions::from_mode(0o555)).unwrap();
 	host.restart();
 	assert!(is_mounted(&b) && !is_mounted(&a));
 	assert_eq!(left_in(&a), ["stray"]);
@@ -841,5 +852,34 @@ fn a_read_only_directory_with_files_in_it_is_given_back() {
 	host.daemon = launch(host.dir.path(), &[], &[]);
 	host.call(&["remove", "b"]);
 	fs::remove_dir_all(&b).unwrap();
+	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn another_mount_namespace_cannot_remove_the_directory_under_a_mount() {
+	let mut host = Host::new();
+	let dir = host.dir.path().join("w");
+	fs::create_dir(&dir).unwrap();
+	let mut elsewhere = Command::new("sh");
+	elsewhere.args(["-c", "echo; read -r _; rm -r \"$0\"; rmdir \"$0\""]);
+	elsewhere.arg(&dir).stdin(Stdio::piped());
+	elsewhere.stdout(Stdio::piped()).stderr(Stdio::piped());
+	unsafe {
+		elsewhere.pre_exec(|| {
+			unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNS)?;
+			let private = MountPropagationFlags::PRIVATE | MountPropagationFlags::REC;
+			Ok(mount_change("/", private)?)
+		});
+	}
+	let mut elsewhere = elsewhere.spawn().unwrap();
+	let ready = elsewhere.stdout.as_mut().unwrap().read_exact(&mut [0]);
+	ready.unwrap();
+	host.mount("w");
+	fs::write(dir.join("f"), "kept").unwrap();
+	drop(elsewhere.stdin.take());
+	let out = elsewhere.wait_with_output().unwrap();
+	assert!(!out.status.success());
+	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "kept");
 	assert!(host.stop());
 }

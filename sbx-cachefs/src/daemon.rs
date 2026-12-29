@@ -32,7 +32,7 @@ use tracing::{Span, error, field::Empty, info, info_span, warn};
 use crate::{
 	error::{Error, FailedFlushes, Result},
 	fs::{CacheFs, Writers},
-	mountpoint::{Stage, check_free, clear_dead, give_back},
+	mountpoint::{Stage, check_free, clear_dead, give_back, is_marked},
 	protocol::{Collected, LiveMount, Mounted, StoreUsage, Usage, WorkspaceUsage, Written},
 	server, write_back,
 };
@@ -206,7 +206,7 @@ impl Daemon {
 		}
 		if let Err(e) = self.mountpoint(&mounts, dir) {
 			let ours = || self.dirs.lock().unwrap().values().any(|d| d == dir);
-			if matches!(e, Error::NotEmpty(_)) && ours() {
+			if matches!(e, Error::NotEmpty(_)) && (is_marked(dir) || ours()) {
 				give_back(dir);
 			}
 			return Err(e);
