@@ -15,15 +15,13 @@ use rustix::{
 		renameat_with, statx,
 	},
 	io::Errno,
-	mount::{MountPropagationFlags, mount_change},
-	process::{getegid, geteuid},
-	thread::{UnshareFlags, unshare_unsafe},
 };
 use tracing::warn;
 
 use crate::{
 	daemon::fusermount,
 	error::{Error, Result},
+	namespace,
 };
 
 pub const COMMAND: &str = "swap";
@@ -264,7 +262,10 @@ impl Swapper {
 		if let Some(errors) = &mut self.child.stderr {
 			errors.read_to_string(&mut said)?;
 		}
-		Err(Error::Swap(said.trim().to_owned()))
+		let said = said.trim();
+		Err(Error::Swap(
+			said.strip_prefix("Error: ").unwrap_or(said).to_owned(),
+		))
 	}
 }
 
@@ -292,16 +293,7 @@ fn retire(dir: &Path) -> io::Result<()> {
 /// The kernel refuses to rename a mountpoint only in a mount namespace that has the mount:
 /// https://git.kernel.org/torvalds/c/8ed936b5671bfb33d89bc60bdcc7cf0470ba52fe
 pub fn run(one: &Path, other: &Path) -> io::Result<()> {
-	let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
-	unsafe { unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNS) }
-		.map_err(|e| io::Error::other(format!("a user namespace is needed: {e}")))?;
-	fs::write("/proc/self/setgroups", "deny")?;
-	fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
-	fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
-	mount_change(
-		"/",
-		MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-	)?;
+	namespace::enter()?;
 	let mut out = io::stdout();
 	out.write_all(&DONE)?;
 	out.flush()?;

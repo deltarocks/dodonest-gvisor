@@ -883,3 +883,30 @@ fn another_mount_namespace_cannot_remove_the_directory_under_a_mount() {
 	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "kept");
 	assert!(host.stop());
 }
+
+#[test]
+#[ignore = "makes a user namespace"]
+fn without_user_namespaces_the_error_says_what_to_turn_on() {
+	let (uid, gid) = (rustix::process::getuid(), rustix::process::getgid());
+	let maps = [
+		("/proc/self/setgroups", "deny".to_owned()),
+		("/proc/self/uid_map", format!("0 {} 1", uid.as_raw())),
+		("/proc/self/gid_map", format!("0 {} 1", gid.as_raw())),
+		("/proc/sys/user/max_user_namespaces", "0".to_owned()),
+	];
+	let mut swap = Command::new(env!("CARGO_BIN_EXE_sbx-cachefs"));
+	swap.args(["swap", "one", "other"]);
+	unsafe {
+		swap.pre_exec(move || {
+			unshare_unsafe(UnshareFlags::NEWUSER)?;
+			maps.iter()
+				.try_for_each(|(path, text)| fs::write(path, text))
+		});
+	}
+	let out = swap.output().unwrap();
+	assert!(!out.status.success());
+	let said = String::from_utf8(out.stderr).unwrap();
+	assert!(said.contains("needs user namespaces"), "{said}");
+	assert!(said.contains("user.max_user_namespaces"), "{said}");
+	assert!(!said.contains("No space"), "{said}");
+}

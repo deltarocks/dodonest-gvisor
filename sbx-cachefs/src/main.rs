@@ -3,6 +3,7 @@ mod daemon;
 mod error;
 mod fs;
 mod mountpoint;
+mod namespace;
 mod protocol;
 mod server;
 mod write_back;
