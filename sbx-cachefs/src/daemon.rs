@@ -69,6 +69,7 @@ pub struct Daemon {
 	options: Options,
 	cache: Cache,
 	mounts: Mutex<BTreeMap<String, Mount>>,
+	dirs: Mutex<BTreeMap<String, PathBuf>>,
 	live: watch::Sender<Vec<LiveMount>>,
 	stopping: AtomicBool,
 }
@@ -88,6 +89,12 @@ fn fusermount(args: &[&str], dir: &Path) -> Result<()> {
 		let said = String::from_utf8_lossy(&out.stderr);
 		return Err(Error::Fusermount(said.trim().to_owned()));
 	}
+	Ok(())
+}
+
+fn find_fusermount() -> Result<()> {
+	let mut command = process::Command::new("fusermount3");
+	command.arg("-V").output().map_err(Error::StartFusermount)?;
 	Ok(())
 }
 
@@ -182,13 +189,25 @@ fn end(mounted: Mount) {
 }
 
 impl Daemon {
-	fn record(&self, mounts: &BTreeMap<String, Mount>) -> Result<()> {
-		let dirs: BTreeMap<_, _> = mounts.iter().map(|(name, m)| (name, &m.dir)).collect();
+	fn record(&self, name: &str, dir: Option<&Path>) -> Result<Option<PathBuf>> {
+		let mut dirs = self.dirs.lock().unwrap();
+		let mut next = dirs.clone();
+		let before = match dir {
+			Some(dir) => next.insert(name.to_owned(), dir.to_owned()),
+			None => next.remove(name),
+		};
 		let path = self.state.join("mounts.json");
 		let new = self.state.join("mounts.json.new");
-		fs::write(&new, serde_json::to_vec(&dirs)?)?;
+		fs::write(&new, serde_json::to_vec(&next)?)?;
 		fs::rename(new, path)?;
-		Ok(())
+		*dirs = next;
+		Ok(before)
+	}
+
+	fn forget(&self, name: &str) {
+		if let Err(e) = self.record(name, None) {
+			warn!("the list of mounts was not updated: {e}");
+		}
 	}
 
 	fn mountpoint(&self, mounts: &BTreeMap<String, Mount>, dir: &Path) -> Result<()> {
@@ -236,19 +255,24 @@ impl Daemon {
 			}
 		}
 		self.mountpoint(&mounts, dir)?;
-		let mounted = self.attach(&mut mounts, name, dir);
-		if mounted.is_err() {
-			give_back(dir);
+		let recorded = self.record(name, Some(dir));
+		let before = recorded.map_err(|e| Error::Record(Box::new(e)))?;
+		if let Some(before) = before.as_deref().filter(|before| *before != dir) {
+			give_back(before);
 		}
-		mounted
+		let mounted = self.attach(name, dir);
+		if mounted.is_err() && before.is_none() {
+			self.forget(name);
+		}
+		mounts.insert(name.to_owned(), mounted?);
+		info!("mounted");
+		Ok(Mounted {
+			name: name.to_owned(),
+			dir: Some(text(dir)),
+		})
 	}
 
-	fn attach(
-		&self,
-		mounts: &mut BTreeMap<String, Mount>,
-		name: &str,
-		dir: &Path,
-	) -> Result<Mounted> {
+	fn attach(&self, name: &str, dir: &Path) -> Result<Mount> {
 		let space = self.cache.workspace(name)?;
 		let writers = Arc::new(Writers::default());
 		let filesystem = CacheFs::new(space, writers.clone(), self.state.clone());
@@ -265,31 +289,27 @@ impl Daemon {
 			dir: dir.to_owned(),
 			error,
 		};
+		find_fusermount()?;
 		let under = File::open(dir).map_err(failed)?;
+		let before = under.metadata().map_err(failed)?.permissions();
 		set_writable(&under, true).map_err(failed)?;
-		let session = fuser::spawn_mount(filesystem, dir, &config).map_err(failed)?;
-		let device = device(dir).map_err(failed)?;
+		let placed = fuser::spawn_mount(filesystem, dir, &config)
+			.and_then(|session| Ok((device(dir)?, session)))
+			.and_then(|placed| set_writable(&under, false).map(|()| placed));
+		let (device, session) = match placed {
+			Ok(placed) => placed,
+			Err(e) => {
+				under.set_permissions(before)?;
+				return Err(failed(e));
+			}
+		};
 		let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
-		let mounted = Mount {
+		Ok(Mount {
 			id: since.as_nanos().to_string(),
 			dir: dir.to_owned(),
 			device,
 			writers,
 			session,
-		};
-		mounts.insert(name.to_owned(), mounted);
-		let kept = set_writable(&under, false).map_err(Error::from);
-		if let Err(e) = kept.and_then(|()| self.record(mounts)) {
-			fusermount(&["-u", "-z"], dir)?;
-			if let Some(mounted) = mounts.remove(name) {
-				end(mounted);
-			}
-			return Err(Error::Record(Box::new(e)));
-		}
-		info!("mounted");
-		Ok(Mounted {
-			name: name.to_owned(),
-			dir: Some(text(dir)),
 		})
 	}
 
@@ -300,9 +320,13 @@ impl Daemon {
 
 	fn try_unmount(&self, name: &str, used: bool) -> Result<()> {
 		let mut mounts = self.mounts.lock().unwrap();
-		let mounted = mounts
-			.get(name)
-			.ok_or_else(|| Error::NotMounted(name.to_owned()))?;
+		let Some(mounted) = mounts.get(name) else {
+			let recorded = self.dirs.lock().unwrap().get(name).cloned();
+			let dir = recorded.ok_or_else(|| Error::NotMounted(name.to_owned()))?;
+			self.forget(name);
+			give_back(&dir);
+			return Ok(());
+		};
 		if !mounted.is_live() {
 			warn!("the mount on {} was detached", mounted.dir.display());
 		} else if used {
@@ -311,11 +335,9 @@ impl Daemon {
 			unmount(&mounted.dir)?;
 		}
 		let mounted = mounts.remove(name).unwrap();
-		if let Err(e) = self.record(&mounts) {
-			warn!("the list of mounts was not updated: {e}");
-		}
-		drop(mounts);
+		self.forget(name);
 		give_back(&mounted.dir);
+		drop(mounts);
 		end(mounted);
 		Ok(())
 	}
@@ -415,9 +437,9 @@ impl Daemon {
 	}
 
 	pub fn remove(&self, name: &str) -> Result<()> {
-		let mounted = self.mounts.lock().unwrap().contains_key(name);
-		if mounted {
-			self.unmount(name, true)?;
+		match self.unmount(name, true) {
+			Ok(()) | Err(Error::NotMounted(_)) => {}
+			Err(e) => return Err(e),
 		}
 		self.cache.remove(name)?;
 		Ok(())
@@ -616,19 +638,21 @@ struct Watched {
 	retry: Instant,
 }
 
-fn remount(daemon: &Daemon) -> Result<()> {
-	let path = daemon.state.join("mounts.json");
-	let dirs: BTreeMap<String, PathBuf> = match fs::read(&path) {
-		Ok(bytes) => serde_json::from_slice(&bytes)?,
-		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-		Err(e) => return Err(e.into()),
-	};
+fn recorded(state: &Path) -> Result<BTreeMap<String, PathBuf>> {
+	match fs::read(state.join("mounts.json")) {
+		Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+		Err(e) => Err(e.into()),
+	}
+}
+
+fn remount(daemon: &Daemon) {
+	let dirs = daemon.dirs.lock().unwrap().clone();
 	for (name, dir) in dirs {
 		if let Err(e) = daemon.mount(&name, &dir) {
 			error!(name, "mount failed: {e}");
 		}
 	}
-	Ok(())
 }
 
 pub fn run(state: &Path, options: Options) -> Result<()> {
@@ -671,16 +695,18 @@ pub fn run(state: &Path, options: Options) -> Result<()> {
 		warn!(name, "lost files: {reason}");
 	}
 	let mut signals = Signals::new([SIGTERM, SIGINT])?;
+	let recorded = recorded(&state)?;
 	let daemon = Arc::new(Daemon {
 		state,
 		options,
 		cache,
 		mounts: Mutex::default(),
+		dirs: Mutex::new(recorded),
 		live: watch::Sender::default(),
 		stopping: AtomicBool::new(false),
 	});
 	let table = File::open("/proc/self/mountinfo")?;
-	remount(&daemon)?;
+	remount(&daemon);
 	daemon.publish_live();
 
 	let socket = socket(&daemon.state);

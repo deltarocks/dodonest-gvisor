@@ -105,11 +105,11 @@ fn is_mounted(dir: &Path) -> bool {
 }
 
 fn start(dir: &Path) -> Child {
-	launch(dir, &[])
+	launch(dir, &[], &[])
 }
 
 #[allow(clippy::zombie_processes)]
-fn launch(dir: &Path, args: &[&str]) -> Child {
+fn launch(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Child {
 	let state = dir.join("state");
 	let _ = fs::remove_file(state.join("socket"));
 	let daemon = Command::new(env!("CARGO_BIN_EXE_sbx-cachefs"))
@@ -117,6 +117,7 @@ fn launch(dir: &Path, args: &[&str]) -> Child {
 		.arg(&state)
 		.args(["daemon", "--idle", "1"])
 		.args(args)
+		.envs(envs.iter().copied())
 		.stdin(Stdio::piped())
 		.spawn()
 		.unwrap();
@@ -596,7 +597,7 @@ fn the_next_daemon_takes_over_from_a_stopping_one_with_unflushed_data() {
 fn an_attached_daemon_ends_with_its_starter_even_while_files_are_in_use() {
 	let mut host = Host::new();
 	assert!(host.stop());
-	host.daemon = launch(host.dir.path(), &["--attached"]);
+	host.daemon = launch(host.dir.path(), &["--attached"], &[]);
 	let (a, b) = (host.mount("a"), host.mount("b"));
 	let data = noise(5_000_000);
 	fs::write(a.join("f"), &data).unwrap();
@@ -680,4 +681,49 @@ fn a_mount_of_another_daemon_is_left_alone_until_it_is_dead() {
 	one.restart();
 	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "one");
 	assert!(one.stop() && other.stop());
+}
+
+fn left_in(dir: &Path) -> Vec<String> {
+	let entries = fs::read_dir(dir).unwrap();
+	let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+	names.collect()
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn a_directory_that_cannot_be_mounted_again_stays_read_only_and_a_new_one_untouched() {
+	let mut host = Host::new();
+	let dir = host.mount("w");
+	fs::write(dir.join("f"), "kept").unwrap();
+	assert!(host.stop());
+	let nowhere = [
+		("PATH", "/nonexistent"),
+		("FUSERMOUNT_PATH", "/nonexistent/fusermount3"),
+	];
+	host.daemon = launch(host.dir.path(), &[], &nowhere);
+	let refused = |dir: &Path| {
+		let made = File::create(dir.join("stray"));
+		made.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+	};
+	assert!(refused(&dir));
+	let new = host.dir.path().join("new");
+	for (name, dir) in [("w", &dir), ("new", &new)] {
+		let mut mount = host.command(&["mount", name, dir.to_str().unwrap()]);
+		let out = mount.stderr(Stdio::piped()).output().unwrap();
+		assert!(!out.status.success());
+		let said = String::from_utf8(out.stderr).unwrap();
+		assert!(said.contains("fusermount3"), "{said}");
+	}
+	assert!(refused(&dir));
+	fs::write(new.join("f"), "").unwrap();
+	assert_eq!(left_in(&new), ["f"]);
+	assert!(host.stop());
+	host.restart();
+	assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "kept");
+	assert!(host.stop());
+	host.daemon = launch(host.dir.path(), &[], &nowhere);
+	host.call(&["remove", "w"]);
+	fs::write(dir.join("plain"), "").unwrap();
+	assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+	assert!(host.stop());
 }
