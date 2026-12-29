@@ -1,8 +1,7 @@
 use std::{
 	collections::{BTreeMap, HashMap},
-	fs::{self, File, Permissions},
+	fs::{self, File},
 	io,
-	os::unix::fs::PermissionsExt,
 	path::{Path, PathBuf},
 	process,
 	sync::{
@@ -18,7 +17,7 @@ use fuser::{BackgroundSession, Config, MountOption};
 use goodlog_progress::SpanExt;
 use rustix::{
 	event::{PollFd, PollFlags, poll},
-	fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx},
+	fs::{AtFlags, CWD, StatxFlags, statx},
 	io::Errno,
 	process::{Resource, Rlimit, getrlimit, setrlimit},
 };
@@ -33,6 +32,7 @@ use tracing::{Span, error, field::Empty, info, info_span, warn};
 use crate::{
 	error::{Error, FailedFlushes, Result},
 	fs::{CacheFs, Writers},
+	mountpoint::{Stage, check_free, clear_dead, give_back},
 	protocol::{Collected, LiveMount, Mounted, StoreUsage, Usage, WorkspaceUsage, Written},
 	server, write_back,
 };
@@ -46,7 +46,6 @@ const RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 const HANDOVER: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
-const OWNER_WRITE: u32 = 0o200;
 const BUSY: Duration = Duration::from_secs(2);
 
 pub struct Options {
@@ -78,7 +77,7 @@ pub fn socket(state: &Path) -> PathBuf {
 	state.join("socket")
 }
 
-fn fusermount(args: &[&str], dir: &Path) -> Result<()> {
+pub fn fusermount(args: &[&str], dir: &Path) -> Result<()> {
 	let out = process::Command::new("fusermount3")
 		.args(args)
 		.arg("--")
@@ -101,43 +100,6 @@ fn find_fusermount() -> Result<()> {
 fn device(dir: &Path) -> io::Result<(u32, u32)> {
 	let found = statx(CWD, dir, AtFlags::STATX_DONT_SYNC, StatxFlags::empty())?;
 	Ok((found.stx_dev_major, found.stx_dev_minor))
-}
-
-fn is_mounted(dir: &Path) -> io::Result<bool> {
-	let found = statx(CWD, dir, AtFlags::STATX_DONT_SYNC, StatxFlags::empty())?;
-	Ok(found.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
-}
-
-fn set_writable(dir: &File, writable: bool) -> io::Result<()> {
-	let mode = dir.metadata()?.permissions().mode();
-	let mode = if writable {
-		mode | OWNER_WRITE
-	} else {
-		mode & !OWNER_WRITE
-	};
-	dir.set_permissions(Permissions::from_mode(mode))
-}
-
-fn give_back(dir: &Path) {
-	let given = match is_mounted(dir) {
-		Ok(true) => Ok(()),
-		Ok(false) => File::open(dir).and_then(|dir| set_writable(&dir, true)),
-		Err(e) => Err(e),
-	};
-	match given {
-		Err(e) if e.kind() != io::ErrorKind::NotFound => {
-			warn!("{} may still be read-only: {e}", dir.display());
-		}
-		_ => {}
-	}
-}
-
-fn clear_dead(dir: &Path) -> Result<()> {
-	let served = rustix::fs::statfs(dir);
-	if matches!(served, Err(Errno::NOTCONN | Errno::CONNABORTED)) {
-		fusermount(&["-u", "-z"], dir)?;
-	}
-	Ok(())
 }
 
 fn made(dir: &Path) -> Result<PathBuf> {
@@ -220,19 +182,7 @@ impl Daemon {
 				dir: m.dir.clone(),
 			});
 		}
-		clear_dead(dir)?;
-		let failed = |error| Error::Read {
-			dir: dir.to_owned(),
-			error,
-		};
-		if is_mounted(dir).map_err(failed)? {
-			return Err(Error::Occupied(dir.to_owned()));
-		}
-		let entries = fs::read_dir(dir).map_err(failed)?;
-		if entries.into_iter().next().is_some() {
-			return Err(Error::NotEmpty(dir.to_owned()));
-		}
-		Ok(())
+		check_free(dir)
 	}
 
 	fn mount(&self, name: &str, dir: &Path) -> Result<Mounted> {
@@ -254,7 +204,13 @@ impl Daemon {
 				end(old);
 			}
 		}
-		self.mountpoint(&mounts, dir)?;
+		if let Err(e) = self.mountpoint(&mounts, dir) {
+			let ours = || self.dirs.lock().unwrap().values().any(|d| d == dir);
+			if matches!(e, Error::NotEmpty(_)) && ours() {
+				give_back(dir);
+			}
+			return Err(e);
+		}
 		let recorded = self.record(name, Some(dir));
 		let before = recorded.map_err(|e| Error::Record(Box::new(e)))?;
 		if let Some(before) = before.as_deref().filter(|before| *before != dir) {
@@ -290,17 +246,16 @@ impl Daemon {
 			error,
 		};
 		find_fusermount()?;
-		let under = File::open(dir).map_err(failed)?;
-		let before = under.metadata().map_err(failed)?.permissions();
-		set_writable(&under, true).map_err(failed)?;
-		let placed = fuser::spawn_mount(filesystem, dir, &config)
-			.and_then(|session| Ok((device(dir)?, session)))
-			.and_then(|placed| set_writable(&under, false).map(|()| placed));
+		let mut stage = Stage::new(dir)?;
+		let placed = fuser::spawn_mount(filesystem, stage.path(), &config)
+			.and_then(|session| Ok((device(stage.path())?, session)))
+			.map_err(failed)
+			.and_then(|placed| stage.swap().map(|()| placed));
 		let (device, session) = match placed {
 			Ok(placed) => placed,
 			Err(e) => {
-				under.set_permissions(before)?;
-				return Err(failed(e));
+				stage.discard();
+				return Err(e);
 			}
 		};
 		let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -666,7 +621,7 @@ pub fn run(state: &Path, options: Options) -> Result<()> {
 	)
 	.map_err(io::Error::from)?;
 	fs::create_dir_all(state)?;
-	fs::set_permissions(state, Permissions::from_mode(0o700))?;
+	fs::set_permissions(state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 	let state = state.canonicalize()?;
 	let (stop, stopped) = mpsc::channel();
 	if options.attached {

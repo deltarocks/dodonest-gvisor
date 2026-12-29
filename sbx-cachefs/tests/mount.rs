@@ -4,6 +4,7 @@ use std::{
 	os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
+	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 	thread,
 	time::{Duration, SystemTime},
 };
@@ -94,7 +95,9 @@ impl Drop for Host {
 			let _ = Command::new("fusermount3")
 				.args(["-u", "-z"])
 				.arg(dir)
+				.stderr(Stdio::null())
 				.status();
+			let _ = fs::set_permissions(dir, Permissions::from_mode(0o700));
 		}
 	}
 }
@@ -683,10 +686,96 @@ fn a_mount_of_another_daemon_is_left_alone_until_it_is_dead() {
 	assert!(one.stop() && other.stop());
 }
 
+struct Raised<'a>(&'a AtomicBool);
+
+impl Drop for Raised<'_> {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+}
+
 fn left_in(dir: &Path) -> Vec<String> {
 	let entries = fs::read_dir(dir).unwrap();
 	let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
 	names.collect()
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn writers_that_never_pause_leave_nothing_under_a_mount() {
+	let mut host = Host::new();
+	let dir = host.mount("w");
+	assert!(host.stop());
+	let (done, made) = (AtomicBool::new(false), AtomicUsize::new(0));
+	let before = File::open(&dir).unwrap();
+	thread::scope(|scope| {
+		for n in 0..6 {
+			let (done, made, dir, before) = (&done, &made, &dir, &before);
+			scope.spawn(move || {
+				for i in 0.. {
+					if done.load(Ordering::Relaxed) {
+						return;
+					}
+					let name = format!("{n}-{i}");
+					let created = if n < 4 {
+						fs::create_dir(dir.join(name))
+					} else {
+						rustix::fs::mkdirat(before, name, 0o755.into()).map_err(io::Error::from)
+					};
+					if created.is_ok() {
+						made.fetch_add(1, Ordering::Relaxed);
+					}
+					thread::sleep(Duration::from_micros(200));
+				}
+			});
+		}
+		let _stop = Raised(&done);
+		for _ in 0..40 {
+			host.restart();
+			assert!(is_mounted(&dir));
+			assert!(host.stop());
+			assert_eq!(left_in(&dir), [""; 0]);
+			assert_eq!(dir.metadata().unwrap().mode() & 0o222, 0);
+		}
+	});
+	assert!(made.into_inner() > 0);
+	assert_eq!(
+		fs::read_dir(host.dir.path()).unwrap().count(),
+		2,
+		"something is left beside the directory"
+	);
+	host.restart();
+	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn a_file_made_during_the_first_mount_is_never_lost() {
+	let mut host = Host::new();
+	let (mut refused, mut mounted) = (0, 0);
+	for i in 0.. {
+		let name = format!("w{i}");
+		let dir = host.dir.path().join(&name);
+		fs::create_dir(&dir).unwrap();
+		let mut mount = host.command(&["mount", &name, dir.to_str().unwrap()]);
+		let mut mount = mount.stderr(Stdio::null()).spawn().unwrap();
+		thread::sleep(Duration::from_millis(i));
+		fs::write(dir.join("f"), "x").unwrap();
+		if !mount.wait().unwrap().success() {
+			refused += 1;
+			assert!(!is_mounted(&dir));
+		} else {
+			mounted += 1;
+			host.mounts.push(dir.clone());
+		}
+		assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "x");
+		fs::write(dir.join("g"), "x").unwrap();
+		if i >= 60 && refused > 0 && mounted > 0 {
+			break;
+		}
+		assert!(i < 1000, "{refused} refused and {mounted} mounted");
+	}
+	assert!(host.stop());
 }
 
 #[test]
@@ -725,5 +814,32 @@ fn a_directory_that_cannot_be_mounted_again_stays_read_only_and_a_new_one_untouc
 	host.call(&["remove", "w"]);
 	fs::write(dir.join("plain"), "").unwrap();
 	assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+	assert!(host.stop());
+}
+
+#[test]
+#[ignore = "mounts with /dev/fuse and fusermount3"]
+fn a_read_only_directory_with_files_in_it_is_given_back() {
+	let mut host = Host::new();
+	let (a, b) = (host.mount("a"), host.mount("b"));
+	fs::write(a.join("f"), "kept").unwrap();
+	let spoil = |dir: &Path| {
+		fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+		fs::write(dir.join("stray"), "").unwrap();
+		fs::set_permissions(dir, Permissions::from_mode(0o555)).unwrap();
+	};
+	assert!(host.stop());
+	spoil(&a);
+	host.restart();
+	assert!(is_mounted(&b) && !is_mounted(&a));
+	assert_eq!(left_in(&a), ["stray"]);
+	fs::remove_dir_all(&a).unwrap();
+	host.call(&["mount", "a", a.to_str().unwrap()]);
+	assert_eq!(fs::read_to_string(a.join("f")).unwrap(), "kept");
+	assert!(host.stop());
+	spoil(&b);
+	host.daemon = launch(host.dir.path(), &[], &[]);
+	host.call(&["remove", "b"]);
+	fs::remove_dir_all(&b).unwrap();
 	assert!(host.stop());
 }

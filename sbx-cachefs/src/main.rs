@@ -2,6 +2,7 @@ mod client;
 mod daemon;
 mod error;
 mod fs;
+mod mountpoint;
 mod protocol;
 mod server;
 mod write_back;
@@ -57,6 +58,8 @@ enum Action {
 	},
 	#[command(name = write_back::COMMAND, hide = true)]
 	WriteBack,
+	#[command(name = mountpoint::COMMAND, hide = true)]
+	Swap { one: PathBuf, other: PathBuf },
 	#[command(flatten)]
 	Client(Command),
 }
@@ -69,6 +72,8 @@ enum Error {
 	Logging(String),
 	#[error("starting the client: {0}")]
 	Runtime(io::Error),
+	#[error("{0}")]
+	Swap(io::Error),
 	#[error(transparent)]
 	WriteBack(#[from] write_back::Error),
 	#[error(transparent)]
@@ -89,12 +94,14 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Error> {
 	let args = Args::parse();
-	if matches!(args.action, Action::WriteBack) {
-		return Ok(write_back::run()?);
+	match &args.action {
+		Action::WriteBack => return Ok(write_back::run()?),
+		Action::Swap { one, other } => return mountpoint::run(one, other).map_err(Error::Swap),
+		_ => {}
 	}
 	let state = args.state.ok_or(Error::NoState)?;
 	match args.action {
-		Action::WriteBack => Ok(()),
+		Action::WriteBack | Action::Swap { .. } => Ok(()),
 		Action::Daemon {
 			upper_limit,
 			idle,

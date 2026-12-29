@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive", "env"] }
 fuser = "0.23"
 goodlog-progress = "0.1.1"
 goodlog-subscriber = { version = "0.1.1", features = ["progress"] }
-rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mount", "process", "thread"] }
 sbx-cache = { version = "0.1.0", path = "../sbx-cache" }
 serde_json = "1"
 signal-hook = "0.4"

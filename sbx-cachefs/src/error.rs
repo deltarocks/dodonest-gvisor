@@ -30,6 +30,8 @@ pub enum Error {
 	Read { dir: PathBuf, error: io::Error },
 	#[error("mounting on {}: {error}", .dir.display())]
 	Mount { dir: PathBuf, error: io::Error },
+	#[error("putting the mount in place: {0}")]
+	Swap(String),
 	#[error("keeping the list of mounts: {0}")]
 	Record(Box<Error>),
 	#[error("the daemon is stopping")]
