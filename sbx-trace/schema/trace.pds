@@ -1,0 +1,39 @@
+import("specializer:bytes", bool, varu64);
+import("specializer:protodef", container, array, buffer);
+
+output() {
+	repr(rust::default) {
+		codec(bytes) {
+			def(Trace);
+		};
+	};
+	repr(ts::default) {
+		codec(bytes) {
+			def(Trace);
+		};
+	};
+};
+
+def(path) => buffer(Count: varu64);
+
+def(paths) => array(Count: varu64) => path;
+
+def(Listing) {
+	export;
+} => container {
+	field(dir) => path;
+	field(names) => paths;
+	field(complete) => bool;
+};
+
+def(Trace) {
+	export;
+} => container {
+	field(version) => varu64;
+	field(found) => paths;
+	field(missing) => paths;
+	field(made) => paths;
+	field(written) => paths;
+	field(removed) => paths;
+	field(listed) => array(Count: varu64) => Listing;
+};
