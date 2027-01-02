@@ -8,5 +8,6 @@
 /sbx-guestfs/target
 /sbx-share/target
 /sbx-acp-hook/target
+/sbx-keep/target
 /sbx-trace/target
 /vendor/smb-server/target

@@ -20,6 +20,7 @@
         sbx-run = final.pkgsStatic.callPackage ./sbx-run/package.nix { };
         sbx-acp-hook = final.pkgsStatic.callPackage ./sbx-acp-hook/package.nix { };
         sbx-trace = final.pkgsStatic.callPackage ./sbx-trace/package.nix { };
+        sbx-keep = final.pkgsStatic.callPackage ./sbx-keep/package.nix { };
         sbx-egress = final.callPackage ./sbx-egress/package.nix { };
         sbx-gvisor = final.callPackage ./package.nix { };
         iron-proxy = final.callPackage ./iron-proxy.nix { };
@@ -44,6 +45,7 @@
               inherit sbx-gvisor sbx-run sbx-egress;
               sbx-acp-hook = pkgs.pkgsStatic.callPackage ./sbx-acp-hook/package.nix { };
               sbx-trace = pkgs.pkgsStatic.callPackage ./sbx-trace/package.nix { };
+              sbx-keep = pkgs.pkgsStatic.callPackage ./sbx-keep/package.nix { };
               sbx-guestfs = pkgs.callPackage ./sbx-guestfs/package.nix { };
               sbx-share = pkgs.callPackage ./sbx-share/package.nix { };
               sbx-cachefs = pkgs.pkgsStatic.callPackage ./sbx-cachefs/package.nix { };
