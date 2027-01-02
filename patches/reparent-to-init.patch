@@ -1,0 +1,12 @@
+--- a/pkg/sentry/kernel/task_exit.go
++++ b/pkg/sentry/kernel/task_exit.go
+@@ -513,6 +513,9 @@
+ 		}
+ 	}
+ 
++	if init := t.tg.pidns.tasks[initTID]; init != nil {
++		return init.tg.anyNonExitingTaskLocked()
++	}
+ 	return nil
+ }
+ 

@@ -47,7 +47,7 @@ buildGo127Module (finalAttrs: {
   doCheck = false;
 
   postConfigure = ''
-    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot vendor/gvisor.dev/gvisor/runsc/fsgofer vendor/gvisor.dev/gvisor/runsc/cmd vendor/gvisor.dev/gvisor/pkg/sentry/control vendor/gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer vendor/gvisor.dev/gvisor/pkg/abi/linux vendor/gvisor.dev/gvisor/pkg/sentry/syscalls/linux vendor/gvisor.dev/gvisor/pkg/lisafs
+    chmod -R u+w vendor/gvisor.dev/gvisor/runsc/container vendor/gvisor.dev/gvisor/runsc/boot vendor/gvisor.dev/gvisor/runsc/fsgofer vendor/gvisor.dev/gvisor/runsc/cmd vendor/gvisor.dev/gvisor/pkg/sentry/control vendor/gvisor.dev/gvisor/pkg/sentry/kernel vendor/gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer vendor/gvisor.dev/gvisor/pkg/abi/linux vendor/gvisor.dev/gvisor/pkg/sentry/syscalls/linux vendor/gvisor.dev/gvisor/pkg/lisafs
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/readonly-container-mount.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/ramfs.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/storefs.patch}
@@ -56,6 +56,7 @@ buildGo127Module (finalAttrs: {
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/gofer-owner.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/systemd.patch}
     patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/volatile-root.patch}
+    patch -p1 -d vendor/gvisor.dev/gvisor < ${./patches/reparent-to-init.patch}
   '';
 
   postBuild = ''
